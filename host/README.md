@@ -49,7 +49,14 @@ iptables 的 nf_tables 版會留下空的 `filter`、`nat` 表，沒有作用。
 
 ## Windows 11
 
-用「以系統管理員身分執行」開啟 PowerShell，並插著隨身棒：
+在 `host\windows` 裡，插著隨身棒：
+
+- **點兩下「設定隨身棒.cmd」**，Windows 詢問時按「是」。它會設定、檢查，還沒通就自動修復一次，最後告訴你能不能用。
+- 要還原就點兩下「還原電腦.cmd」。
+
+每台電腦設定一次。過程存在同一個資料夾的 `dongle.log`，裡面有 tailnet 名稱，不要公開貼出來。
+
+想自己下指令的話，用「以系統管理員身分執行」開啟 PowerShell，並插著隨身棒：
 
 ```powershell
 cd <專案資料夾>\host\windows
@@ -101,6 +108,7 @@ ICS 同時只能有一張對內網卡。網路共用**現在或以前**給別張
 
 - `linux/tests/run-netns-tests.sh`：在拋棄式的命名空間裡跑完整流程，不需要 root，碰不到真正的網路。
   NetworkManager 的部分用模擬的 `nmcli`。
+- `windows/tests/Easy.Tests.ps1`：點兩下的流程（`Easy-Dongle.ps1` 和兩個 `.cmd`），也不需要管理員權限。
 - `windows/tests/Mock.Tests.ps1`：用假的系統函式跑完整流程，不需要管理員權限。
 
 ## 主機名稱（`ssh nas`）

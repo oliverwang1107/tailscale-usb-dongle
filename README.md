@@ -82,7 +82,14 @@ cd firmware\dongle
 
 ## 設定電腦
 
-Windows 用管理員 PowerShell，插著隨身棒執行：
+Windows 11：把專案下載成 zip 並**解壓縮**（或只複製 `host\windows` 資料夾）。在 `host\windows` 裡，插著隨身棒：
+
+- **點兩下「設定隨身棒.cmd」**，Windows 詢問時按「是」。它會設定、檢查，還沒通就自動修復一次，最後告訴你能不能用。
+- 要還原就點兩下「還原電腦.cmd」。
+
+每台電腦設定一次。過程存在同一個資料夾的 `dongle.log`，裡面有 tailnet 名稱，不要公開貼出來。
+
+想自己下指令的話，用管理員 PowerShell：
 
 ```powershell
 cd host\windows
