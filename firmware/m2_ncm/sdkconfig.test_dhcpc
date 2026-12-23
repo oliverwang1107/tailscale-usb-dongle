@@ -1,0 +1,3 @@
+# Build check only: DHCP client mode
+CONFIG_USB_RECOVERY_TIMER_S=600
+CONFIG_USB_NCM_ADDR_DHCP_CLIENT=y

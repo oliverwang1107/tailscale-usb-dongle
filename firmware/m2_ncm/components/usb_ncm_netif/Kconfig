@@ -1,0 +1,81 @@
+menu "USB NCM network interface"
+    choice USB_NCM_ADDR
+        prompt "Address mode"
+        default USB_NCM_ADDR_BENCH
+        config USB_NCM_ADDR_BENCH
+            bool "BENCH: DHCP server for the host, no router and no DNS offered"
+        config USB_NCM_ADDR_DHCP_CLIENT
+            bool "DHCP client: the host shares its network"
+        config USB_NCM_ADDR_STATIC
+            bool "STATIC"
+    endchoice
+
+    config USB_NCM_IP
+        string "IPv4 address of the stick"
+        depends on !USB_NCM_ADDR_DHCP_CLIENT
+        default "192.168.77.1" if USB_NCM_ADDR_BENCH
+        default "192.168.137.2"
+
+    config USB_NCM_NETMASK
+        string "Netmask"
+        depends on !USB_NCM_ADDR_DHCP_CLIENT
+        default "255.255.255.0"
+
+    config USB_NCM_GATEWAY
+        string "Gateway (the host); ignored in BENCH mode"
+        depends on !USB_NCM_ADDR_DHCP_CLIENT
+        default "0.0.0.0" if USB_NCM_ADDR_BENCH
+        default "192.168.137.1"
+
+    config USB_NCM_DNS
+        string "DNS server; ignored in BENCH mode"
+        depends on !USB_NCM_ADDR_DHCP_CLIENT
+        default "0.0.0.0" if USB_NCM_ADDR_BENCH
+        default "192.168.137.1"
+
+    config USB_NCM_ROUTE_PRIO
+        int "Default route priority"
+        default 50
+
+    config USB_NCM_TASK_PRIO
+        int "TinyUSB task priority"
+        range 1 24
+        default 19
+        help
+            Must be above every task that encrypts. Packets forwarded from this
+            interface into WireGuard are encrypted in the lwIP task (priority 18),
+            so the default is one above that.
+
+    config USB_NCM_TASK_CORE
+        int "TinyUSB task core"
+        range 0 1
+        default 0
+
+    config USB_NCM_TX_QUEUE_BYTES
+        int "Transmit queue size in bytes"
+        range 4096 262144
+        default 24576
+        help
+            Frames wait here while all NTBs are in use. A full 1514-byte frame
+            takes 1524 bytes. When the queue is full the frame is refused
+            (lwIP TCP retries it) and counted in tx_drop_full.
+
+    config USB_NCM_TX_QUEUE_SPIRAM
+        bool "Put the transmit queue in PSRAM"
+        depends on SPIRAM
+        default n
+
+    config USB_NCM_RX_MIN_FREE_HEAP
+        int "Keep this much internal heap free when receiving (bytes)"
+        range 4096 262144
+        default 24576
+        help
+            A received frame is copied to internal heap only if this much stays
+            free. Otherwise the host is held back (USB NAK) for up to 250 ms, then
+            that one frame is dropped (rx_drop).
+
+    config USB_NCM_CONSOLE_BUF
+        int "CDC console buffer in bytes"
+        range 512 16384
+        default 4096
+endmenu

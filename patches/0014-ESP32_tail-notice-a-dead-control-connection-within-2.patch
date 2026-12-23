@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reliab <reliab@localhost>
+Date: Wed, 23 Dec 2026 20:38:38 +0800
+Subject: [PATCH 14/14] ESP32_tail: notice a dead control connection within 20
+ s
+
+Work package reliab, item 3.
+
+What: H2 PINGs go out every 5 s; the server's acknowledgements are now looked
+at. If the server has answered on this connection before and then does not for
+20 s, coord reconnects. The 120 s watchdog on stream 5 is unchanged, and PING
+acknowledgements still do not feed it.
+
+Why: when a NAT forgets the connection nothing comes back, and until the 120 s
+are over the control plane shows the device offline and peers do not hear of a
+new endpoint.
+---
+ components/microlink/include/microlink_internal.h |  4 ++++
+ components/microlink/src/ml_coord.c               | 11 +++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index acf8ced..933fc77 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -157,6 +157,7 @@ extern "C" {
+ 
+ /* Control plane timing */
+ #define ML_CTRL_WATCHDOG_MS             120000
++#define ML_CTRL_PING_ACK_TIMEOUT_MS     20000   /* ESP32_tail: four H2 PINGs without an answer */
+ #define ML_CTRL_BACKOFF_MAX_MS          30000
+ #define ML_CTRL_KEEPALIVE_MS            60000
+ 
+@@ -486,6 +487,9 @@ typedef struct {
+     /* NodeKeyChallenge from EarlyNoise (kept between handshake and register) */
+     uint8_t node_key_challenge[32];
+     bool has_node_key_challenge;
++    /* ESP32_tail: when the server last acknowledged one of our H2 PINGs on
++     * this connection (0 = not yet) */
++    uint64_t ping_ack_ms;
+     /* Receive timeout the coord reads honour; SO_RCVTIMEO is only a slice
+      * of it (see coord_set_rcv_timeout) */
+     uint32_t rcv_timeout_ms;
+diff --git a/components/microlink/src/ml_coord.c b/components/microlink/src/ml_coord.c
+index 856ca1c..ac832cf 100644
+--- a/components/microlink/src/ml_coord.c
++++ b/components/microlink/src/ml_coord.c
+@@ -2645,6 +2645,8 @@ static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_
+             memcpy(pong + 9, payload, 8);
+             noise_send(ml, noise, pong, sizeof(pong));
+             ESP_LOGD(TAG, "Sent HTTP/2 PONG in response to server PING");
++        } else if (f_type == 0x06) {
++            ml->coord_st.ping_ack_ms = ml_get_time_ms();    /* ESP32_tail */
+         } else if (f_type == 0x04 && !(f_flags & 0x01)) {
+             /* SETTINGS from server: ACK */
+             uint8_t settings_ack[9] = {0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00};
+@@ -3276,6 +3278,7 @@ void ml_coord_task(void *arg) {
+             }
+ 
+             state = COORD_LONG_POLL;
++            ml->coord_st.ping_ack_ms = 0;
+             ml->state = ML_STATE_CONNECTED;
+             reconnect_attempts = 0;
+             ml_ota_confirm();
+@@ -3536,6 +3539,14 @@ void ml_coord_task(void *arg) {
+                     ESP_LOGW(TAG, "Long-poll connection lost");
+                     state = COORD_RECONNECTING;
+                     break;
++                } else if (ml->coord_st.ping_ack_ms &&
++                           ml_get_time_ms() - ml->coord_st.ping_ack_ms > ML_CTRL_PING_ACK_TIMEOUT_MS) {
++                    /* ESP32_tail: nothing left to read and no answer to our
++                     * PINGs: the connection is dead. Only a second way to
++                     * fail; an answer does not feed the watchdog above. */
++                    ESP_LOGW(TAG, "Control plane stopped answering PINGs");
++                    state = COORD_RECONNECTING;
++                    break;
+                 }
+ 
+                 /* No extra sleep: poll_map_update() already blocked in select() */
+-- 
+2.49.0.windows.1
+

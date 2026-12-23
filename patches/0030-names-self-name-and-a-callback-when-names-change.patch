@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Wed, 23 Dec 2026 20:14:08 +0800
+Subject: [PATCH] names: our own tailnet name and a callback when names change
+
+ESP32_tail work package "names": a DNS responder on the USB side needs the
+machines' names and addresses.
+
+What:
+- microlink_get_self_name(): Node.Name from the netmap (initial fetch and
+  long-poll updates). Upstream drops it. It is the only reliable source of the
+  tailnet's DNS suffix, and our name can differ from the one we asked for.
+- microlink_set_names_callback(): called on the wg_mgr task after peers were
+  added, renamed, removed or changed state, and after our own node was sent.
+
+Why a callback: peers[] belongs to the wg_mgr task and has no lock.
+microlink_get_peer_info() from another task can read a half-written entry, and
+upstream's peer callback only reports additions, not renames or removals. A
+lock around the table would be held across flash writes and calls into lwIP,
+and the reader here is the lwIP thread itself.
+---
+
+diff --git a/components/microlink/include/microlink.h b/components/microlink/include/microlink.h
+index 2c5b0dc..f14c0af 100644
+--- a/components/microlink/include/microlink.h
++++ b/components/microlink/include/microlink.h
+@@ -112,9 +112,13 @@ typedef enum {
+ /* Longest login URL microlink_get_auth_url() can return, with the NUL */
+ #define MICROLINK_AUTH_URL_MAX 256
+ 
++/* ESP32_tail: longest name microlink_get_self_name() can return, with the NUL */
++#define MICROLINK_SELF_NAME_MAX 256
++
+ /* Callback types */
+ typedef void (*microlink_state_cb_t)(microlink_t *ml, microlink_state_t state, void *user_data);
+ typedef void (*microlink_peer_cb_t)(microlink_t *ml, const microlink_peer_info_t *peer, void *user_data);
++typedef void (*microlink_names_cb_t)(microlink_t *ml, void *user_data);
+ typedef void (*microlink_data_cb_t)(microlink_t *ml, uint32_t src_ip, const uint8_t *data,
+                                      size_t len, void *user_data);
+ 
+@@ -287,6 +291,31 @@ void microlink_set_state_callback(microlink_t *ml, microlink_state_cb_t cb, void
+ void microlink_set_peer_callback(microlink_t *ml, microlink_peer_cb_t cb, void *user_data);
+ void microlink_set_data_callback(microlink_t *ml, microlink_data_cb_t cb, void *user_data);
+ 
++/**
++ * @brief ESP32_tail: be told when the names or addresses in the tailnet may have changed
++ *
++ * Called after peers were added, renamed, removed or changed their online
++ * state, and after the control plane sent our own node. It runs on the
++ * WireGuard manager task, the owner of the peer table: inside the callback
++ * microlink_get_peer_count() and microlink_get_peer_info() read a table that
++ * cannot change (from any other task they may see a peer half written). Copy
++ * what you need and return quickly. Changes that happen before the callback
++ * is set are reported once it is.
++ */
++void microlink_set_names_callback(microlink_t *ml, microlink_names_cb_t cb, void *user_data);
++
++/**
++ * @brief ESP32_tail: our own full name in the tailnet, as the control plane
++ *        gave it ("stick.tail12345.ts.net", no trailing dot)
++ *
++ * It can differ from config.device_name: the control plane renames
++ * duplicates and the user can rename a machine. What follows the first dot is
++ * the tailnet's DNS suffix. Safe from any task.
++ * @return ESP_OK, ESP_ERR_NOT_FOUND before the first netmap,
++ *         ESP_ERR_INVALID_SIZE if buf is too small, ESP_ERR_INVALID_ARG
++ */
++esp_err_t microlink_get_self_name(microlink_t *ml, char *buf, size_t buf_len);
++
+ /**
+  * @brief Convert VPN IP to string
+  */
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index 933fc77..1cfa46b 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -632,6 +632,9 @@ struct microlink_s {
+     void *peer_cb_data;
+     microlink_data_cb_t data_cb;
+     void *data_cb_data;
++    microlink_names_cb_t names_cb;      /* ESP32_tail: called by wg_mgr only */
++    void *names_cb_data;
++    bool names_dirty;                   /* ... when this is set; only accessed with __atomic builtins */
+ 
+     /* HTTP Config Server (peer allowlist, runtime settings) */
+     ml_config_ctx_t *config_httpd;
+@@ -645,6 +648,11 @@ struct microlink_s {
+      * under ml_coord's auth_url lock, read by microlink_get_auth_url(). */
+     char auth_url[MICROLINK_AUTH_URL_MAX];
+ 
++    /* ESP32_tail: our Node.Name without the trailing dot (empty = not known
++     * yet). Written by the coord task under ml_coord's auth_url lock, read by
++     * microlink_get_self_name(). */
++    char self_name[MICROLINK_SELF_NAME_MAX];
++
+     /* Control plane host override (empty = use ML_CTRL_HOST default).
+      * Set from config struct or NVS at boot for Headscale/Ionscale/custom
+      * coordinators. */
+diff --git a/components/microlink/src/microlink.c b/components/microlink/src/microlink.c
+index 36bdc98..2f971a5 100644
+--- a/components/microlink/src/microlink.c
++++ b/components/microlink/src/microlink.c
+@@ -1097,6 +1097,12 @@ void microlink_set_data_callback(microlink_t *ml, microlink_data_cb_t cb, void *
+     if (ml) { ml->data_cb = cb; ml->data_cb_data = user_data; }
+ }
+ 
++void microlink_set_names_callback(microlink_t *ml, microlink_names_cb_t cb, void *user_data) {
++    if (!ml) return;
++    ml->names_cb_data = user_data;
++    __atomic_store_n(&ml->names_cb, cb, __ATOMIC_RELEASE);
++}
++
+ /* ============================================================================
+  * Utilities
+  * ========================================================================== */
+diff --git a/components/microlink/src/ml_coord.c b/components/microlink/src/ml_coord.c
+index ac832cf..be1277c 100644
+--- a/components/microlink/src/ml_coord.c
++++ b/components/microlink/src/ml_coord.c
+@@ -1011,6 +1011,38 @@ esp_err_t microlink_get_auth_url(microlink_t *ml, char *buf, size_t buf_len) {
+     return ret;
+ }
+ 
++/* ESP32_tail: remember our own name from a MapResponse's Node. A name that is
++ * missing, empty or too long leaves the old one. The Node may also carry a
++ * new address, so the names callback is due either way. */
++static void set_self_name(microlink_t *ml, const cJSON *node) {
++    const cJSON *name = cJSON_GetObjectItem(node, "Name");
++    size_t n = cJSON_IsString(name) && name->valuestring ? strlen(name->valuestring) : 0;
++    if (n > 0 && name->valuestring[n - 1] == '.') n--;
++    if (n > 0 && n < sizeof(ml->self_name)) {
++        taskENTER_CRITICAL(&s_auth_url_lock);
++        memcpy(ml->self_name, name->valuestring, n);
++        ml->self_name[n] = '\0';
++        taskEXIT_CRITICAL(&s_auth_url_lock);
++    }
++    __atomic_store_n(&ml->names_dirty, true, __ATOMIC_RELEASE);
++}
++
++esp_err_t microlink_get_self_name(microlink_t *ml, char *buf, size_t buf_len) {
++    if (!ml || !buf || buf_len == 0) return ESP_ERR_INVALID_ARG;
++    esp_err_t ret = ESP_OK;
++    taskENTER_CRITICAL(&s_auth_url_lock);
++    size_t n = strnlen(ml->self_name, sizeof(ml->self_name));
++    if (n == 0) {
++        ret = ESP_ERR_NOT_FOUND;
++    } else if (n >= buf_len) {
++        ret = ESP_ERR_INVALID_SIZE;
++    } else {
++        memcpy(buf, ml->self_name, n + 1);
++    }
++    taskEXIT_CRITICAL(&s_auth_url_lock);
++    return ret;
++}
++
+ /* An AuthURL is shown to the user (and as a QR code), so accept only a
+  * plain http(s) URL of printable ASCII that fits. */
+ static bool auth_url_ok(const char *url) {
+@@ -1932,6 +1964,7 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
+     }
+ 
+     parse_key_expiry(ml, node);
++    set_self_name(ml, node);
+ }
+ 
+ /* ESP32_tail: also for the self node in a long-poll message, so that a key that
+@@ -2537,6 +2570,7 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
+                 }
+             }
+         }
++        set_self_name(ml, node);
+     }
+ 
+     parse_peers_from_map_response(ml, update_json);
+diff --git a/components/microlink/src/ml_wg_mgr.c b/components/microlink/src/ml_wg_mgr.c
+index 8d62004..ef54211 100644
+--- a/components/microlink/src/ml_wg_mgr.c
++++ b/components/microlink/src/ml_wg_mgr.c
+@@ -1303,11 +1303,16 @@ static void reprobe_direct_paths(microlink_t *ml) {
+ 
+ static void process_peer_updates(microlink_t *ml) {
+     ml_peer_update_t *update;
++    bool table_touched = false;
+     /* One flash write for everything this drain changes in the peer cache
+      * (a full netmap of adds, a stale-peer sweep), not one per peer. */
+     ml_peer_nvs_batch_begin();
+     while (xQueueReceive(ml->peer_update_queue, &update, 0) == pdTRUE) {
+         if (!update) continue;
++        if (update->action != ML_PEER_REQ_HANDSHAKE && update->action != ML_PEER_REQ_CMM_ALL &&
++            update->action != ML_PEER_REQ_REPROBE) {
++            table_touched = true;
++        }
+         switch (update->action) {
+         case ML_PEER_ADD:
+             add_peer(ml, update);
+@@ -1337,6 +1342,15 @@ static void process_peer_updates(microlink_t *ml) {
+         free(update);
+     }
+     ml_peer_nvs_batch_end();
++    if (table_touched) __atomic_store_n(&ml->names_dirty, true, __ATOMIC_RELEASE);
++}
++
++/* ESP32_tail: the names callback runs here, on the task that owns peers[] */
++static void notify_names(microlink_t *ml) {
++    microlink_names_cb_t cb = __atomic_load_n(&ml->names_cb, __ATOMIC_ACQUIRE);
++    if (cb && __atomic_exchange_n(&ml->names_dirty, false, __ATOMIC_ACQ_REL)) {
++        cb(ml, ml->names_cb_data);
++    }
+ }
+ 
+ /* Paced CallMeMaybe sweep for ML_PEER_REQ_CMM_ALL: one peer per 50 ms so a
+@@ -2604,6 +2618,7 @@ void ml_wg_mgr_task(void *arg) {
+     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
+         /* Process peer updates from coord task (and app-side requests) */
+         process_peer_updates(ml);
++        notify_names(ml);
+         cmm_sweep_step(ml);
+ 
+         /* Track DERP connection state for DISCO.

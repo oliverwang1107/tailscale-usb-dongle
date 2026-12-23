@@ -1,0 +1,2 @@
+# Keep every file byte for byte: the patches in patches/ need the CRLF line endings of third_party/microlink
+* -text

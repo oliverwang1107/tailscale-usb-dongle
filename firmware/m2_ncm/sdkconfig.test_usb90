@@ -1,0 +1,2 @@
+# Stage 2: TinyUSB with a short dead-man timer
+CONFIG_USB_RECOVERY_TIMER_S=90

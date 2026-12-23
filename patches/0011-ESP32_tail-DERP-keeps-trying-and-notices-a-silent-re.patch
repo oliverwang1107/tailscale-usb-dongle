@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reliab <reliab@localhost>
+Date: Wed, 23 Dec 2026 20:38:31 +0800
+Subject: [PATCH 11/14] ESP32_tail: DERP keeps trying and notices a silent
+ relay
+
+Work package reliab, item 3.
+
+What:
+- After 3 failed connects the DERP task tries again after 2, 4, 8, 16 and then
+  every 30 s. Upstream waited for coord to register again, which does not
+  happen while the control connection is fine: no relay until then.
+- A relay that has been quiet for 15 s gets a DERP ping (frame 0x12, answered
+  with 0x13 by Tailscale's derpserver.handleFramePing); no answer for 10 s
+  means reconnect. A relay that never answered a ping is given 135 s, twice its
+  keepalive interval. Upstream recorded last_recv_ms but never looked at it, so
+  a dead connection stayed "connected" until TCP gave up (minutes).
+- A reconnect request cuts the 2 s pause between connects short.
+
+The rules are pure functions in src/ml_recovery.h, tested in
+test/host/test_recovery.c.
+---
+ .../microlink/include/microlink_internal.h    |   2 +
+ components/microlink/src/ml_derp.c            | 108 +++++++++++++-----
+ components/microlink/src/ml_recovery.h        |  31 +++++
+ test/host/CMakeLists.txt                      |   5 +
+ test/host/test_recovery.c                     |  48 ++++++++
+ 5 files changed, 163 insertions(+), 31 deletions(-)
+ create mode 100644 components/microlink/src/ml_recovery.h
+ create mode 100644 test/host/test_recovery.c
+
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index e3efb89..eeab483 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -447,6 +447,8 @@ typedef struct {
+ #endif
+     bool connected;
+     uint64_t last_recv_ms;          /* For keepalive watchdog */
++    uint64_t ping_sent_ms;          /* ESP32_tail: last DERP ping on this connection, 0 = none */
++    bool answers_ping;              /* ESP32_tail: the relay has answered one */
+ } ml_derp_conn_t;
+ 
+ /* ============================================================================
+diff --git a/components/microlink/src/ml_derp.c b/components/microlink/src/ml_derp.c
+index 1ae0cf0..bf02100 100644
+--- a/components/microlink/src/ml_derp.c
++++ b/components/microlink/src/ml_derp.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "microlink_internal.h"
++#include "ml_recovery.h"
+ #include "esp_log.h"
+ #include "esp_timer.h"
+ #include "esp_random.h"
+@@ -361,6 +362,7 @@ static void dispatch_derp_frame(microlink_t *ml, uint8_t frame_type,
+ 
+     case DERP_FRAME_PONG:
+         ESP_LOGD(TAG, "DERP PONG received");
++        ml->derp.answers_ping = true;
+         break;
+ 
+     case DERP_FRAME_PEER_GONE:
+@@ -599,6 +601,50 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
+  * Unified DERP I/O Task
+  * ========================================================================== */
+ 
++/* ESP32_tail: a relay that is gone without a word (the uplink changed, a NAT
++ * forgot the connection) used to be noticed only when TCP gave up sending,
++ * after minutes. Ping it when it has been quiet; one that never answered a
++ * ping still sends a keepalive every 60-65 s (Tailscale's derp.KeepAlive). */
++#define DERP_PING_IDLE_MS       15000
++#define DERP_PING_TIMEOUT_MS    10000
++#define DERP_SILENT_TIMEOUT_MS  135000
++
++/* Returns false if the connection has to be made again. */
++static bool derp_check_alive(microlink_t *ml) {
++    uint64_t now = ml_get_time_ms();
++    switch (ml_live_check(now, ml->derp.last_recv_ms, ml->derp.ping_sent_ms, DERP_PING_IDLE_MS,
++                          ml->derp.answers_ping ? DERP_PING_TIMEOUT_MS : DERP_SILENT_TIMEOUT_MS)) {
++    case ML_LIVE_PING:
++        ml->derp.ping_sent_ms = now;
++        return derp_write_frame(ml, DERP_FRAME_PING, (const uint8_t *)&now, sizeof(now)) >= 0;
++    case ML_LIVE_DEAD:
++        ESP_LOGW(TAG, "DERP relay silent for %lu s",
++                 (unsigned long)((now - ml->derp.last_recv_ms) / 1000));
++        return false;
++    default:
++        return true;
++    }
++}
++
++/* Up to 3 connects, 2 s apart (less if a new reconnect request comes in). */
++static bool derp_try_connect(microlink_t *ml) {
++    for (int attempt = 0; attempt < 3; attempt++) {
++        if (attempt > 0) {
++            ESP_LOGW(TAG, "DERP connect retry %d/3 in 2s...", attempt + 1);
++            xEventGroupWaitBits(ml->events, ML_EVT_DERP_RECONNECT | ML_EVT_SHUTDOWN_REQUEST,
++                                pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
++        }
++        /* Each attempt can cost a DNS timeout plus a 20 s TLS
++         * handshake; don't start one that stop will discard. */
++        if (ml_shutdown_requested(ml)) break;
++        /* A request made before this attempt is answered by it */
++        xEventGroupClearBits(ml->events, ML_EVT_DERP_RECONNECT);
++        if (ml_derp_connect(ml) == ESP_OK) return true;
++        ESP_LOGW(TAG, "DERP connect attempt %d failed", attempt + 1);
++    }
++    return false;
++}
++
+ void ml_derp_tx_task(void *arg) {
+     microlink_t *ml = (microlink_t *)arg;
+     ESP_LOGI(TAG, "DERP I/O task started (Core %d)", xPortGetCoreID());
+@@ -611,6 +657,8 @@ void ml_derp_tx_task(void *arg) {
+     uint64_t last_heartbeat_ms = 0;
+     uint64_t connected_since_ms = 0;
+     bool verbose_phase = false;  /* verbose logging for first 15s after connect */
++    uint32_t failed_rounds = 0;  /* ESP32_tail: go on after 3 failed connects */
++    uint64_t retry_at_ms = 0;    /* 0 = no retry pending */
+ 
+     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
+         loop_count++;
+@@ -648,26 +696,12 @@ void ml_derp_tx_task(void *arg) {
+             if (bits & ML_EVT_DERP_CONNECT_REQ) {
+                 xEventGroupClearBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
+             }
++            bool tried = false;
+             if ((bits & ML_EVT_DERP_CONNECT_REQ) && !ml->derp.connected &&
+                 !(bits & ML_EVT_DERP_RECONNECT)) {
+-                /* Retry up to 3 times with 2s backoff */
+-                for (int attempt = 0; attempt < 3 && !ml->derp.connected; attempt++) {
+-                    if (attempt > 0) {
+-                        ESP_LOGW(TAG, "DERP connect retry %d/3 in 2s...", attempt + 1);
+-                        vTaskDelay(pdMS_TO_TICKS(2000));
+-                    } else {
+-                        ESP_LOGI(TAG, "DERP connect requested, connecting from I/O task");
+-                    }
+-                    /* Each attempt can cost a DNS timeout plus a 20 s TLS
+-                     * handshake; don't start one that stop will discard. */
+-                    if (ml_shutdown_requested(ml)) break;
+-                    if (ml_derp_connect(ml) == ESP_OK) {
+-                        connected_since_ms = ml_get_time_ms();
+-                        verbose_phase = true;
+-                        break;
+-                    }
+-                    ESP_LOGW(TAG, "DERP connect attempt %d failed", attempt + 1);
+-                }
++                ESP_LOGI(TAG, "DERP connect requested, connecting from I/O task");
++                derp_try_connect(ml);
++                tried = true;
+             }
+             if (bits & ML_EVT_DERP_RECONNECT) {
+                 xEventGroupClearBits(ml->events, ML_EVT_DERP_RECONNECT);
+@@ -677,19 +711,19 @@ void ml_derp_tx_task(void *arg) {
+                 verbose_phase = false;
+                 /* Auto-reconnect after disconnect */
+                 vTaskDelay(pdMS_TO_TICKS(1000));
+-                for (int attempt = 0; attempt < 3 && !ml->derp.connected; attempt++) {
+-                    if (attempt > 0) {
+-                        ESP_LOGW(TAG, "DERP reconnect retry %d/3 in 2s...", attempt + 1);
+-                        vTaskDelay(pdMS_TO_TICKS(2000));
+-                    }
+-                    if (ml_shutdown_requested(ml)) break;
+-                    if (ml_derp_connect(ml) == ESP_OK) {
+-                        connected_since_ms = ml_get_time_ms();
+-                        verbose_phase = true;
+-                        break;
+-                    }
+-                    ESP_LOGW(TAG, "DERP reconnect attempt %d failed", attempt + 1);
+-                }
++                derp_try_connect(ml);
++                tried = true;
++            }
++            if (tried && ml->derp.connected) {
++                connected_since_ms = ml_get_time_ms();
++                verbose_phase = true;
++                failed_rounds = 0;
++                retry_at_ms = 0;
++            } else if (tried) {
++                /* Upstream stopped here until coord registered again */
++                uint32_t wait_ms = ml_derp_retry_ms(++failed_rounds);
++                retry_at_ms = ml_get_time_ms() + wait_ms;
++                ESP_LOGW(TAG, "DERP: next try in %lu s", (unsigned long)(wait_ms / 1000));
+             }
+         }
+ 
+@@ -700,6 +734,10 @@ void ml_derp_tx_task(void *arg) {
+ 
+         if (!ml->derp.connected) {
+             /* Not connected - just wait and check again */
++            if (retry_at_ms && ml_get_time_ms() >= retry_at_ms) {
++                retry_at_ms = 0;
++                xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
++            }
+             vTaskDelay(pdMS_TO_TICKS(100));
+             continue;
+         }
+@@ -757,6 +795,12 @@ void ml_derp_tx_task(void *arg) {
+             }
+         }
+ 
++        if (ml->derp.connected && !derp_check_alive(ml)) {
++            ml->derp.connected = false;
++            xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
++            continue;
++        }
++
+         /* Block until there is work (incoming data, queued TX) or a timeout */
+         derp_idle_wait(ml);
+     }
+@@ -1263,6 +1307,8 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
+ 
+     ml->derp.connected = true;
+     ml->derp.last_recv_ms = ml_get_time_ms();
++    ml->derp.ping_sent_ms = 0;
++    ml->derp.answers_ping = false;
+     xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECTED);
+ 
+     int64_t t_derp_done = esp_timer_get_time();
+diff --git a/components/microlink/src/ml_recovery.h b/components/microlink/src/ml_recovery.h
+new file mode 100644
+index 0000000..0184eb3
+--- /dev/null
++++ b/components/microlink/src/ml_recovery.h
+@@ -0,0 +1,31 @@
++/*
++ * ESP32_tail: when to try a connection again and when to give one up.
++ * Pure functions, no ESP-IDF, so that test/host/test_recovery.c can run them.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Wait after `rounds` (>= 1) failed rounds of DERP connects: 2, 4, 8, 16, then
++ * every 30 s. */
++static inline uint32_t ml_derp_retry_ms(uint32_t rounds) {
++    if (rounds < 1) rounds = 1;
++    return rounds > 4 ? 30000 : 1000u << rounds;
++}
++
++typedef enum {
++    ML_LIVE_OK,
++    ML_LIVE_PING,       /* nothing heard for idle_ms: send a ping */
++    ML_LIVE_DEAD,       /* that ping stayed unanswered for timeout_ms */
++} ml_live_t;
++
++/* Is the other end of a connection still there? Any received data counts.
++ * Times are from one monotonic clock; last_rx may be newer than now.
++ * ping_sent is the time of the last ping, 0 if there was none. */
++static inline ml_live_t ml_live_check(uint64_t now, uint64_t last_rx, uint64_t ping_sent,
++                                      uint32_t idle_ms, uint32_t timeout_ms) {
++    if (now <= last_rx || now - last_rx < idle_ms) return ML_LIVE_OK;
++    if (ping_sent <= last_rx) return ML_LIVE_PING;
++    return now > ping_sent && now - ping_sent >= timeout_ms ? ML_LIVE_DEAD : ML_LIVE_OK;
++}
+diff --git a/test/host/CMakeLists.txt b/test/host/CMakeLists.txt
+index 2acd7fb..068d59d 100644
+--- a/test/host/CMakeLists.txt
++++ b/test/host/CMakeLists.txt
+@@ -82,6 +82,11 @@ set_source_files_properties(${WG_SRC}/crypto/refc/chacha20.c
+ add_test(NAME noise_aead COMMAND test_noise_aead)
+ add_test(NAME at_validate COMMAND test_at_validate)
+ 
++# ESP32_tail: retry waits and liveness checks (header-only)
++add_executable(test_recovery test_recovery.c)
++target_include_directories(test_recovery PRIVATE ${ML_SRC}/src)
++add_test(NAME recovery COMMAND test_recovery)
++
+ # Crypto known-answer tests (RFC 7748 / 8439 / 7693 + NaCl box). The firmware
+ # compiles these sources with -O2 and the rest with -Os, so build the test at
+ # both levels: optimiser-sensitive UB in the vendored crypto fails here first.
+diff --git a/test/host/test_recovery.c b/test/host/test_recovery.c
+new file mode 100644
+index 0000000..45de3e3
+--- /dev/null
++++ b/test/host/test_recovery.c
+@@ -0,0 +1,48 @@
++/*
++ * ESP32_tail: tests for components/microlink/src/ml_recovery.h (retry waits and
++ * liveness checks of the control and DERP connections).
++ */
++#include <stdio.h>
++#include "ml_recovery.h"
++
++static int failures = 0;
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
++
++static void test_derp_retry(void) {
++    CHECK(ml_derp_retry_ms(0) == 2000);
++    CHECK(ml_derp_retry_ms(1) == 2000);
++    CHECK(ml_derp_retry_ms(2) == 4000);
++    CHECK(ml_derp_retry_ms(4) == 16000);
++    CHECK(ml_derp_retry_ms(5) == 30000);
++    CHECK(ml_derp_retry_ms(4000000000u) == 30000);
++}
++
++static void test_live(void) {
++    const uint32_t idle = 15000, tmo = 10000;
++    CHECK(ml_live_check(100000, 90000, 0, idle, tmo) == ML_LIVE_OK);
++    CHECK(ml_live_check(100000, 100001, 0, idle, tmo) == ML_LIVE_OK);      /* rx newer than now */
++    CHECK(ml_live_check(105000, 90000, 0, idle, tmo) == ML_LIVE_PING);
++    CHECK(ml_live_check(105000, 90000, 80000, idle, tmo) == ML_LIVE_PING); /* old ping was answered */
++    CHECK(ml_live_check(106000, 90000, 105000, idle, tmo) == ML_LIVE_OK);  /* waiting for the answer */
++    CHECK(ml_live_check(114999, 90000, 105000, idle, tmo) == ML_LIVE_OK);
++    CHECK(ml_live_check(115000, 90000, 105000, idle, tmo) == ML_LIVE_DEAD);
++    CHECK(ml_live_check(115000, 110000, 105000, idle, tmo) == ML_LIVE_OK); /* answered */
++
++    /* a connection that dies silently is given up within idle + timeout */
++    uint64_t last_rx = 1000, ping = 0, t;
++    int pings = 0;
++    for (t = 1000; t < 100000; t += 250) {
++        ml_live_t l = ml_live_check(t, last_rx, ping, idle, tmo);
++        if (l == ML_LIVE_PING) { ping = t; pings++; }
++        if (l == ML_LIVE_DEAD) break;
++    }
++    CHECK(pings == 1);
++    CHECK(t == 1000 + idle + tmo);
++}
++
++int main(void) {
++    test_derp_retry();
++    test_live();
++    printf(failures ? "%d FAILED\n" : "recovery: all passed\n", failures);
++    return failures ? 1 : 0;
++}
+-- 
+2.49.0.windows.1
+

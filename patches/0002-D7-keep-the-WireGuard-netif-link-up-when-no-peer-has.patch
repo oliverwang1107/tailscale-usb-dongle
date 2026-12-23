@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Mon, 21 Dec 2026 06:27:39 +0800
+Subject: [PATCH 2/6] D7: keep the WireGuard netif link up when no peer has a
+ session
+
+ESP32_tail work package D, decision D7 (docs/PLAN.md).
+
+What: wireguardif_periodic() and wireguardif_tmr() no longer clear
+NETIF_FLAG_LINK_UP when no peer has a keypair; wireguardif_mark_link_down()
+is removed. The owner still brings the link up once (MicroLink:
+wg_netif_bring_up_in_tcpip) and down with the netif (wg_netif_remove_in_tcpip).
+
+Why: lwIP's ip4_route() skips netifs whose link is down. With no session,
+traffic for 100.64.0.0/10 then fell through to the default netif: over
+Wi-Fi it went to the LAN router, and on the dongle (D4) it would go back to
+the USB NCM link and be dropped. It never reached the WireGuard output
+path, so D6 could not queue it or start a handshake. "Link up" now means
+"the tunnel exists", not "some peer has a session right now".
+
+Test: test_wg_ondemand.c, test_link_stays_up.
+---
+ .../wireguard_lwip/src/wireguardif.c          | 42 +++++++------------
+ test/host/test_wg_ondemand.c                  | 21 ++++++++++
+ 2 files changed, 36 insertions(+), 27 deletions(-)
+
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguardif.c b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+index 168ae13..001f045 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguardif.c
++++ b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+@@ -166,17 +166,13 @@ static void wireguardif_mark_link_up(struct netif *netif) {
+ 	wireguardif_set_link(netif, true);
+ }
+ 
+-// Both call sites (wireguardif_tmr() and wireguardif_periodic(), the periodic
+-// per-peer keepalive/rekey/timeout sweep) run once per tick, not once per
+-// packet, but still worth skipping the dispatch once the flag is already
+-// clear (the common steady-state case, either "link up" or "link already
+-// reported down").
+-static void wireguardif_mark_link_down(struct netif *netif) {
+-	if (!(netif->flags & NETIF_FLAG_LINK_UP)) {
+-		return;
+-	}
+-	wireguardif_set_link(netif, false);
+-}
++// ESP32_tail D7 (docs/PLAN.md): wireguardif_mark_link_down() is gone. The
++// periodic sweep used to clear NETIF_FLAG_LINK_UP whenever no peer had a
++// session. lwIP's ip4_route() skips a netif whose link is down, so a packet
++// for a tailnet address then left through the default netif (Wi-Fi, or the
++// USB NCM link to the host) instead of reaching the D6 queue and starting a
++// handshake. The owner brings the link up once at start and takes it down
++// with the netif; in between it stays up.
+ 
+ 
+ // The underlay is IPv4-only for now: every output path reads the destination
+@@ -1655,18 +1651,13 @@ static void wireguardif_tmr(void *arg) {
+ 	// Reschedule this timer
+ 	sys_timeout(WIREGUARDIF_TIMER_MSECS, wireguardif_tmr, device);
+ 
+-	// Check periodic things
+-	bool link_up = false;
++	// Check periodic things. ESP32_tail D7: the link stays up even when no
++	// peer has a session.
+ 	for (x=0; x < WIREGUARD_MAX_PEERS; x++) {
+-		if (device->peers[x].valid && wireguardif_service_peer(device, &device->peers[x], x)) {
+-			link_up = true;
++		if (device->peers[x].valid) {
++			(void)wireguardif_service_peer(device, &device->peers[x], x);
+ 		}
+ 	}
+-
+-	if (!link_up) {
+-		// Clear the IF-UP flag on netif
+-		wireguardif_mark_link_down(device->netif);
+-	}
+ 	// ESP32_tail D6
+ 	wireguardif_pending_service(device);
+ }
+@@ -1680,15 +1671,12 @@ void wireguardif_periodic(struct netif *netif) {
+ 
+ 	// Perform the same work as wireguardif_tmr but from the caller's task context,
+ 	// avoiding heavy crypto (X25519, ChaCha20-Poly1305) on the lwIP TCPIP thread.
+-	bool link_up = false;
++	// ESP32_tail D7: the link stays up even when no peer has a session.
+ 	for (x = 0; x < WIREGUARD_MAX_PEERS; x++) {
+-		if (device->peers[x].valid && wireguardif_service_peer(device, &device->peers[x], x)) {
+-			link_up = true;
++		if (device->peers[x].valid) {
++			(void)wireguardif_service_peer(device, &device->peers[x], x);
+ 		}
+ 	}
+-	if (!link_up) {
+-		wireguardif_mark_link_down(device->netif);
+-	}
+ 	// ESP32_tail D6
+ 	wireguardif_pending_service(device);
+ }
+@@ -1793,7 +1781,7 @@ err_t wireguardif_init(struct netif *netif) {
+ 								netif->hwaddr_len = 0;
+ 								netif->mtu = WIREGUARDIF_MTU;
+ 								// We set up no state flags here - caller should set them
+-								// NETIF_FLAG_LINK_UP is automatically set/cleared when at least one peer is connected
++								// NETIF_FLAG_LINK_UP is set when a peer connects; ESP32_tail D7: no longer cleared
+ 								netif->flags = 0;
+ 
+ 								udp_recv(udp, wireguardif_network_rx, device);
+diff --git a/test/host/test_wg_ondemand.c b/test/host/test_wg_ondemand.c
+index 9083a52..4974394 100644
+--- a/test/host/test_wg_ondemand.c
++++ b/test/host/test_wg_ondemand.c
+@@ -8,6 +8,9 @@
+  *     session is up, as initiator or as responder. The queue is bounded per
+  *     peer and in all, expires, and is freed with the peer.
+  *
++ * D7: the netif link stays up when no peer has a session, so lwIP keeps
++ *     routing tailnet addresses into the tunnel (and into the D6 queue).
++ *
+  * Same harness as test_wg_roaming.c: two (or more) real wireguardif
+  * instances; whatever one hands to its UDP output callback lands in a log
+  * here, and the test delivers it to the other side's wireguardif_network_rx().
+@@ -432,6 +435,23 @@ static void test_limits(void) {
+ 	free(extra);
+ }
+ 
++/* D7: no session anywhere, and the link is still up after the periodic sweep */
++static void test_link_stays_up(void) {
++	side_up(&device_side, 1);
++	side_up(&server_side, 2);
++	(void)add_peer(&device_side, &server_side, &SERVER_ADDR, PORT);
++	REQUIRE(device_side.netif.flags & NETIF_FLAG_LINK_UP);
++	wireguardif_periodic(&device_side.netif);
++	clock_ms += 30000;
++	wireguardif_periodic(&device_side.netif);
++	CHECK(device_side.netif.flags & NETIF_FLAG_LINK_UP);
++	/* ... so a packet still reaches the queue and asks for a handshake */
++	CHECK(send_ip(&device_side, 2, 1) == ERR_OK);
++	CHECK(device_side.asked == 1);
++	side_down(&device_side);
++	side_down(&server_side);
++}
++
+ int main(void) {
+ 	IP_ADDR4(&DEVICE_ADDR, 192, 168, 1, 10);
+ 	IP_ADDR4(&SERVER_ADDR, 203, 0, 113, 5);
+@@ -440,6 +460,7 @@ int main(void) {
+ 	test_queue_then_handshake();
+ 	test_responder_flush();
+ 	test_limits();
++	test_link_stays_up();
+ 
+ 	CHECK(live_pbufs == 0);
+ 	CHECK(live_blocks == 0);

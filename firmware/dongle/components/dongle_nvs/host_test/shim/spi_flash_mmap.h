@@ -1,0 +1,4 @@
+#pragma once
+#define SPI_FLASH_SEC_SIZE 4096
+#define ESP_ERR_FLASH_OP_FAIL 0x6001
+#define ESP_ERR_FLASH_OP_TIMEOUT 0x6002

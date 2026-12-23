@@ -1,0 +1,2 @@
+# Development bench image: dead-man timer 10 min, extended over UDP 5000 ("timer <s>") during long runs
+CONFIG_USB_RECOVERY_TIMER_S=600

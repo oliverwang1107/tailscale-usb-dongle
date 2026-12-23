@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Mon, 21 Dec 2026 06:29:58 +0800
+Subject: [PATCH 4/6] D22: passive keep-alive 10 s after unanswered data
+
+ESP32_tail work package D, decision D22 (docs/PLAN.md).
+
+What: wireguardif remembers when a peer last sent a transport packet with a
+payload (peer->last_data_rx; keep-alives do not count). If nothing has been
+sent to that peer since, and KEEPALIVE_TIMEOUT (10 s) has passed, the
+periodic sweep sends one keep-alive. One try per data packet received.
+Counted in wireguard_stats.passive_keepalives. A switch
+(wireguardif_set_passive_keepalive, ml_wg_mgr_set_passive_keepalive), on by
+default, exists only for A/B measurements.
+
+Why: this is WireGuard's passive keep-alive (paper section 6.5,
+wireguard-go timers.go), which wireguard-lwip lacks. MicroLink only has a
+persistent keep-alive every 25 s. A peer that sent data and hears nothing
+for KEEPALIVE_TIMEOUT + REKEY_TIMEOUT = 15 s starts a new handshake. Work
+package A saw exactly that on board A: 23 extra handshakes in 25 minutes,
+each 15.1-15.4 s after a ping reply. Each costs X25519 work on both sides.
+
+Test: test_wg_ondemand.c, test_passive_keepalive (fires at 10 s, once; not
+for a keep-alive; not when we answered; not when switched off).
+---
+ .../components/wireguard_lwip/src/wireguard.h |  6 ++
+ .../wireguard_lwip/src/wireguardif.c          | 36 +++++++++
+ .../wireguard_lwip/src/wireguardif.h          |  4 +
+ .../microlink/include/microlink_internal.h    |  3 +
+ components/microlink/src/ml_wg_mgr.c          |  8 ++
+ test/host/test_wg_ondemand.c                  | 76 +++++++++++++++++++
+ 6 files changed, 133 insertions(+)
+
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguard.h b/components/microlink/components/wireguard_lwip/src/wireguard.h
+index 385acb1..b8b4106 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguard.h
++++ b/components/microlink/components/wireguard_lwip/src/wireguard.h
+@@ -140,6 +140,7 @@ struct wireguard_stats {
+ 	uint32_t hs_initiations;	// handshake initiations sent
+ 	uint32_t hs_initiator_done;	// sessions started as initiator
+ 	uint32_t hs_responder_done;	// sessions started as responder
++	uint32_t passive_keepalives;	// D22: keep-alives sent because data came in and nothing went back
+ };
+ 
+ struct wireguard_keypair {
+@@ -233,6 +234,9 @@ struct wireguard_peer {
+ 	// last_tx and last_rx of data packets
+ 	uint32_t last_tx;
+ 	uint32_t last_rx;
++	// ESP32_tail D22: last transport packet with a payload (not a keep-alive)
++	// from this peer; 0 once a passive keep-alive was sent for it
++	uint32_t last_data_rx;
+ 
+ 	// We set this flag on RX/TX of packets if we think that we should initiate a new handshake
+ 	bool send_handshake;
+@@ -295,6 +299,8 @@ struct wireguard_device {
+ 	uint32_t pending_seq;
+ 	uint8_t pending_n;
+ 	struct wireguard_stats stats;
++	// ESP32_tail D22: passive keep-alive off (test switch; default on)
++	bool passive_keepalive_off;
+ 
+ 	bool valid;
+ };
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguardif.c b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+index 001f045..3b90430 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguardif.c
++++ b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+@@ -899,6 +899,10 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
+ 						now = wireguard_sys_now();
+ 						keypair->last_rx = now;
+ 						peer->last_rx = now;
++						// ESP32_tail D22: data (not a keep-alive) wants an answer
++						if (pbuf->tot_len > 0) {
++							peer->last_data_rx = now ? now : 1;
++						}
+ 
+ 						// Check to see if we should rekey
+ 						if (keypair->initiator && wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME - peer->keepalive_interval - REKEY_TIMEOUT)) {
+@@ -1568,6 +1572,22 @@ static bool should_send_keepalive(struct wireguard_peer *peer) {
+ 	return result;
+ }
+ 
++// ESP32_tail D22 (docs/PLAN.md): passive keep-alive, as in the WireGuard
++// paper (6.5) and wireguard-go: the peer sent us data and for
++// KEEPALIVE_TIMEOUT (10 s) we have sent nothing back, so send an empty
++// packet. A peer that sent data and hears nothing for KEEPALIVE_TIMEOUT +
++// REKEY_TIMEOUT (15 s) starts a new handshake; the persistent keep-alive
++// (25 s in MicroLink) came too late for that: 23 extra handshakes in 25
++// minutes on board A. One try per data packet received. Caller holds the
++// state lock.
++static bool should_send_passive_keepalive(const struct wireguard_device *device, const struct wireguard_peer *peer) {
++	return !device->passive_keepalive_off &&
++		(peer->last_data_rx != 0) &&
++		((int32_t)(peer->last_data_rx - peer->last_tx) > 0) &&
++		wireguard_expired(peer->last_data_rx, KEEPALIVE_TIMEOUT) &&
++		(peer->curr_keypair.valid || peer->prev_keypair.valid);
++}
++
+ static bool should_destroy_current_keypair(struct wireguard_peer *peer) {
+ 	bool result = false;
+ 	if (peer->curr_keypair.valid &&
+@@ -1591,6 +1611,7 @@ static bool should_reset_peer(struct wireguard_peer *peer) {
+ // timer and wireguardif_periodic(). Returns true if the peer has keys.
+ static bool wireguardif_service_peer(struct wireguard_device *device, struct wireguard_peer *peer, int idx) {
+ 	bool keepalive;
++	bool passive;
+ 	bool initiate;
+ 	bool has_keys;
+ 
+@@ -1612,12 +1633,20 @@ static bool wireguardif_service_peer(struct wireguard_device *device, struct wir
+ 		keypair_destroy(&peer->curr_keypair);
+ 	}
+ 	keepalive = should_send_keepalive(peer);
++	// ESP32_tail D22
++	passive = !keepalive && should_send_passive_keepalive(device, peer);
++	if (passive) {
++		peer->last_data_rx = 0;
++	}
+ 	initiate = should_send_initiation(peer);
+ 	wg_state_unlock();
+ 
+ 	if (keepalive) {
+ 		wireguardif_send_keepalive(device, peer);
+ 	}
++	if (passive && wireguardif_output_to_peer(device->netif, NULL, NULL, peer) == ERR_OK) {
++		WG_STAT_INC(device, passive_keepalives);
++	}
+ 	if (initiate) {
+ 		if (LOG_LOCAL_LEVEL >= ESP_LOG_DEBUG && esp_log_level_get(WG_TAG) >= ESP_LOG_DEBUG) {
+ 			// ipaddr_ntoa() has one static buffer, so format both addresses separately
+@@ -1916,6 +1945,13 @@ void wireguardif_get_stats(struct netif *netif, struct wireguard_stats *out) {
+ 	}
+ }
+ 
++// ESP32_tail D22: passive keep-alive on (default) or off, for A/B tests
++void wireguardif_set_passive_keepalive(struct netif *netif, bool on) {
++	if (netif && netif->state) {
++		((struct wireguard_device *)netif->state)->passive_keepalive_off = !on;
++	}
++}
++
+ void wireguardif_force_derp_output(struct netif *netif, bool force) {
+ 	LWIP_ASSERT("netif != NULL", (netif != NULL));
+ 	LWIP_ASSERT("state != NULL", (netif->state != NULL));
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguardif.h b/components/microlink/components/wireguard_lwip/src/wireguardif.h
+index 6b6b89e..5de33ba 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguardif.h
++++ b/components/microlink/components/wireguard_lwip/src/wireguardif.h
+@@ -200,4 +200,8 @@ void wireguardif_set_no_session_cb(struct netif *netif, wireguard_no_session_fn
+ // ESP32_tail D6/D22: copy out the device counters (zeros if no device).
+ void wireguardif_get_stats(struct netif *netif, struct wireguard_stats *out);
+ 
++// ESP32_tail D22: passive keep-alive on (the default) or off. The switch is
++// for A/B measurements; leave it on.
++void wireguardif_set_passive_keepalive(struct netif *netif, bool on);
++
+ #endif /* _WIREGUARDIF_H_ */
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index 0ba6265..28e3018 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -737,8 +737,11 @@ typedef struct {
+     uint32_t hs_initiations;      /* handshake initiations sent */
+     uint32_t hs_initiator_done;   /* sessions started as initiator */
+     uint32_t hs_responder_done;   /* sessions started as responder */
++    uint32_t passive_keepalives;  /* D22: keep-alives answering data that got no reply */
+ } ml_wg_stats_t;
+ esp_err_t ml_wg_mgr_get_stats(microlink_t *ml, ml_wg_stats_t *out);
++/* ESP32_tail D22: passive keep-alive on (default) or off, for A/B tests. */
++esp_err_t ml_wg_mgr_set_passive_keepalive(microlink_t *ml, bool on);
+ void ml_wg_mgr_update_transport(microlink_t *ml);
+ 
+ /* ml_stun.c */
+diff --git a/components/microlink/src/ml_wg_mgr.c b/components/microlink/src/ml_wg_mgr.c
+index dd02fff..a1327a0 100644
+--- a/components/microlink/src/ml_wg_mgr.c
++++ b/components/microlink/src/ml_wg_mgr.c
+@@ -2379,6 +2379,14 @@ esp_err_t ml_wg_mgr_get_stats(microlink_t *ml, ml_wg_stats_t *out) {
+     out->hs_initiations = s.hs_initiations;
+     out->hs_initiator_done = s.hs_initiator_done;
+     out->hs_responder_done = s.hs_responder_done;
++    out->passive_keepalives = s.passive_keepalives;
++    return ESP_OK;
++}
++
++/* ESP32_tail D22: a plain flag in the device, read by wg_mgr's periodic. */
++esp_err_t ml_wg_mgr_set_passive_keepalive(microlink_t *ml, bool on) {
++    if (!ml || !ml->wg_netif) return ESP_ERR_INVALID_STATE;
++    wireguardif_set_passive_keepalive((struct netif *)ml->wg_netif, on);
+     return ESP_OK;
+ }
+ 
+diff --git a/test/host/test_wg_ondemand.c b/test/host/test_wg_ondemand.c
+index 4974394..bf4ecff 100644
+--- a/test/host/test_wg_ondemand.c
++++ b/test/host/test_wg_ondemand.c
+@@ -11,6 +11,10 @@
+  * D7: the netif link stays up when no peer has a session, so lwIP keeps
+  *     routing tailnet addresses into the tunnel (and into the D6 queue).
+  *
++ * D22: passive keep-alive: data came in and nothing went back for 10 s, so
++ *      an empty packet goes back; once per data packet; never for a
++ *      keep-alive; not when we answered; not when switched off.
++ *
+  * Same harness as test_wg_roaming.c: two (or more) real wireguardif
+  * instances; whatever one hands to its UDP output callback lands in a log
+  * here, and the test delivers it to the other side's wireguardif_network_rx().
+@@ -452,6 +456,77 @@ static void test_link_stays_up(void) {
+ 	side_down(&server_side);
+ }
+ 
++/* D22 */
++static void test_passive_keepalive(void) {
++	side_up(&device_side, 1);
++	side_up(&server_side, 2);
++	u8_t srv = add_peer(&device_side, &server_side, &SERVER_ADDR, PORT);
++	(void)add_peer(&server_side, &device_side, NULL, 0);
++	REQUIRE(wireguardif_connect(&device_side.netif, srv) == ERR_OK);
++	deliver_one(&device_side, 0, &server_side, &DEVICE_ADDR, PORT);   /* initiation */
++	deliver_one(&server_side, 0, &device_side, &SERVER_ADDR, PORT);   /* response; device sends a keep-alive */
++	deliver_one(&device_side, 1, &server_side, &DEVICE_ADDR, PORT);   /* server may send from now on */
++	unsigned base = device_side.sent;
++	REQUIRE(base == 2);
++
++	/* The server sends data (a ping reply, say); the device has nothing to send */
++	clock_ms += 1000;
++	REQUIRE(send_ip(&server_side, 1, 1) == ERR_OK);
++	deliver_one(&server_side, server_side.sent - 1, &device_side, &SERVER_ADDR, PORT);
++	CHECK(device_side.delivered == 1);
++	clock_ms += 9600;                       /* 9.6 s after the data: not yet */
++	wireguardif_periodic(&device_side.netif);
++	CHECK(device_side.sent == base);
++	clock_ms += 400;                        /* 10 s: one keep-alive */
++	wireguardif_periodic(&device_side.netif);
++	CHECK(device_side.sent == base + 1);
++	CHECK(device_side.wire[base].len == sizeof(struct message_transport_data) + WIREGUARD_AUTHTAG_LEN);
++	CHECK(stats_of(&device_side).passive_keepalives == 1);
++	clock_ms += 2000;                       /* and only one */
++	wireguardif_periodic(&device_side.netif);
++	CHECK(device_side.sent == base + 1);
++
++	/* Data that the device answers within 10 s needs no keep-alive */
++	REQUIRE(send_ip(&server_side, 1, 2) == ERR_OK);
++	deliver_one(&server_side, server_side.sent - 1, &device_side, &SERVER_ADDR, PORT);
++	clock_ms += 2000;
++	REQUIRE(send_ip(&device_side, 2, 1) == ERR_OK);
++	CHECK(device_side.sent == base + 2);
++	clock_ms += 9000;
++	wireguardif_periodic(&device_side.netif);
++	CHECK(device_side.sent == base + 2);
++
++	/* A keep-alive from the server asks for nothing */
++	deliver_one(&device_side, base, &server_side, &DEVICE_ADDR, PORT);   /* (server needs nothing from it) */
++	REQUIRE(server_side.dev->peers[0].valid);
++	clock_ms += 1000;
++	{
++		/* the server's persistent keep-alive, forced by an old last_tx */
++		unsigned before = server_side.sent;
++		server_side.dev->peers[0].last_tx = clock_ms - 26000;
++		wireguardif_periodic(&server_side.netif);
++		REQUIRE(server_side.sent == before + 1);
++		deliver_one(&server_side, before, &device_side, &SERVER_ADDR, PORT);
++	}
++	clock_ms += 10500;
++	wireguardif_periodic(&device_side.netif);
++	CHECK(stats_of(&device_side).passive_keepalives == 1);
++
++	/* Switched off */
++	wireguardif_set_passive_keepalive(&device_side.netif, false);
++	REQUIRE(send_ip(&device_side, 2, 2) == ERR_OK);   /* recent last_tx: no persistent keep-alive below */
++	unsigned sent = device_side.sent;
++	REQUIRE(send_ip(&server_side, 1, 3) == ERR_OK);
++	deliver_one(&server_side, server_side.sent - 1, &device_side, &SERVER_ADDR, PORT);
++	clock_ms += 10500;
++	wireguardif_periodic(&device_side.netif);
++	CHECK(stats_of(&device_side).passive_keepalives == 1);
++	CHECK(device_side.sent == sent);
++
++	side_down(&device_side);
++	side_down(&server_side);
++}
++
+ int main(void) {
+ 	IP_ADDR4(&DEVICE_ADDR, 192, 168, 1, 10);
+ 	IP_ADDR4(&SERVER_ADDR, 203, 0, 113, 5);
+@@ -461,6 +536,7 @@ int main(void) {
+ 	test_responder_flush();
+ 	test_limits();
+ 	test_link_stays_up();
++	test_passive_keepalive();
+ 
+ 	CHECK(live_pbufs == 0);
+ 	CHECK(live_blocks == 0);

@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reliab <reliab@localhost>
+Date: Wed, 23 Dec 2026 20:38:33 +0800
+Subject: [PATCH 12/14] ESP32_tail: ask less often after a refused registration
+
+Work package reliab, item 2.
+
+What:
+- After AUTH_FAILED coord waits 1, 2, 5 and then 10 minutes between
+  registrations (was: every 16 s for ever). Any command (microlink_rebind)
+  ends the wait. The other tasks keep running, so existing WireGuard sessions
+  go on and the application does not have to stop MicroLink.
+- An error answer to a Followup (the login page has expired) is no refusal:
+  the state stays NEEDS_LOGIN and the next registration brings a new URL.
+
+Why: the product stopped for good on the first AUTH_FAILED, also when only the
+login URL had run out.
+---
+ components/microlink/src/ml_coord.c    | 19 +++++++++++++++++--
+ components/microlink/src/ml_recovery.h |  9 +++++++++
+ test/host/test_recovery.c              | 10 ++++++++++
+ 3 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/components/microlink/src/ml_coord.c b/components/microlink/src/ml_coord.c
+index f088090..2dab0c1 100644
+--- a/components/microlink/src/ml_coord.c
++++ b/components/microlink/src/ml_coord.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "microlink_internal.h"
++#include "ml_recovery.h"
+ #include "ml_filter.h"
+ #include "x25519.h"
+ #include "esp_log.h"
+@@ -1356,6 +1357,9 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
+         ESP_LOGE(TAG, "Registration rejected by control plane: %s", reg_err->valuestring);
+         cJSON_Delete(resp_json);
+         set_auth_url(ml, NULL);   /* e.g. an expired login: start over */
++        /* ESP32_tail: nobody was refused, the login page only ran out. Stay in
++         * NEEDS_LOGIN; the next registration brings a new URL. */
++        if (followup) return ML_REG_PENDING;
+         return ML_REG_AUTH_FAILED;
+     }
+     cJSON *authorized = cJSON_GetObjectItem(resp_json, "MachineAuthorized");
+@@ -3005,6 +3009,8 @@ void ml_coord_task(void *arg) {
+     ml_coord_cmd_t cmd;
+     uint64_t last_activity_ms = ml_get_time_ms();
+     int reconnect_attempts = 0;
++    uint32_t refusals = 0;          /* ESP32_tail: AUTH_FAILED in a row */
++    bool refused = false;           /* the wait that follows is for a refusal */
+ 
+     /* Noise protocol state - owned exclusively by this task */
+     ml_noise_state_t noise = {0};
+@@ -3039,6 +3045,7 @@ void ml_coord_task(void *arg) {
+             case ML_CMD_FORCE_RECONNECT:
+                 state = COORD_RECONNECTING;
+                 reconnect_attempts = 0;     /* ESP32_tail: not after the old backoff */
++                refused = false;
+                 break;
+             case ML_CMD_UPDATE_ENDPOINTS:
+                 /* TODO: Send endpoint update on existing H2 connection */
+@@ -3153,8 +3160,11 @@ void ml_coord_task(void *arg) {
+                     if (reg_rc == ML_REG_AUTH_FAILED) {
+                         /* Not transient: retrying with the same key will keep
+                          * failing. Notify the host (its "re-login" prompt) and
+-                         * jump to maximum backoff — the loop keeps running in
+-                         * case the key is re-enabled server-side. */
++                         * wait longer each time (ml_refused_wait_ms) — the loop
++                         * keeps running in case the key is re-enabled
++                         * server-side. */
++                        refusals++;
++                        refused = true;
+                         ml->state = ML_STATE_AUTH_FAILED;
+                         if (ml->state_cb) {
+                             ml->state_cb(ml, ML_STATE_AUTH_FAILED, ml->state_cb_data);
+@@ -3165,6 +3175,7 @@ void ml_coord_task(void *arg) {
+                     state = COORD_RECONNECTING;
+                     break;
+                 }
++                refusals = 0;
+             }
+             state = COORD_FETCH_PEERS;
+             break;
+@@ -3515,6 +3526,10 @@ void ml_coord_task(void *arg) {
+             {
+                 uint32_t backoff_ms = 1000 << (reconnect_attempts > 4 ? 4 : reconnect_attempts);
+                 if (backoff_ms > ML_CTRL_BACKOFF_MAX_MS) backoff_ms = ML_CTRL_BACKOFF_MAX_MS;
++                /* ESP32_tail: once per refusal; a lost connection on the way
++                 * to the next answer is retried as usual */
++                if (refused) backoff_ms = ml_refused_wait_ms(refusals);
++                refused = false;
+ 
+                 ESP_LOGI(TAG, "Reconnecting in %lu ms (attempt %d)",
+                          (unsigned long)backoff_ms, reconnect_attempts + 1);
+diff --git a/components/microlink/src/ml_recovery.h b/components/microlink/src/ml_recovery.h
+index 0184eb3..00fe8eb 100644
+--- a/components/microlink/src/ml_recovery.h
++++ b/components/microlink/src/ml_recovery.h
+@@ -14,6 +14,15 @@ static inline uint32_t ml_derp_retry_ms(uint32_t rounds) {
+     return rounds > 4 ? 30000 : 1000u << rounds;
+ }
+ 
++/* Wait before asking again after the control plane has refused the
++ * registration `refusals` (>= 1) times in a row: 1, 2, 5, then 10 minutes. */
++static inline uint32_t ml_refused_wait_ms(uint32_t refusals) {
++    static const uint32_t minutes[] = {1, 2, 5, 10};
++    if (refusals < 1) refusals = 1;
++    if (refusals > 4) refusals = 4;
++    return minutes[refusals - 1] * 60000u;
++}
++
+ typedef enum {
+     ML_LIVE_OK,
+     ML_LIVE_PING,       /* nothing heard for idle_ms: send a ping */
+diff --git a/test/host/test_recovery.c b/test/host/test_recovery.c
+index 45de3e3..0319aac 100644
+--- a/test/host/test_recovery.c
++++ b/test/host/test_recovery.c
+@@ -17,6 +17,15 @@ static void test_derp_retry(void) {
+     CHECK(ml_derp_retry_ms(4000000000u) == 30000);
+ }
+ 
++static void test_refused(void) {
++    CHECK(ml_refused_wait_ms(0) == 60000);
++    CHECK(ml_refused_wait_ms(1) == 60000);
++    CHECK(ml_refused_wait_ms(2) == 120000);
++    CHECK(ml_refused_wait_ms(3) == 300000);
++    CHECK(ml_refused_wait_ms(4) == 600000);
++    CHECK(ml_refused_wait_ms(1000000) == 600000);
++}
++
+ static void test_live(void) {
+     const uint32_t idle = 15000, tmo = 10000;
+     CHECK(ml_live_check(100000, 90000, 0, idle, tmo) == ML_LIVE_OK);
+@@ -42,6 +51,7 @@ static void test_live(void) {
+ 
+ int main(void) {
+     test_derp_retry();
++    test_refused();
+     test_live();
+     printf(failures ? "%d FAILED\n" : "recovery: all passed\n", failures);
+     return failures ? 1 : 0;
+-- 
+2.49.0.windows.1
+

@@ -1,0 +1,37 @@
+menu "Dongle network glue (dongle_net)"
+
+    config DONGLE_TCPWIN
+        bool "Keep large TCP transfers from filling the queues, so that SSH stays responsive"
+        default n
+        help
+            Off: forwarded TCP is left alone, a large transfer keeps as much data on the way as both
+            ends allow (64 KB and more). All of it waits for the USB bus, most of it in the PC's USB
+            network driver, where the stick cannot let other packets pass. Every other connection
+            waits behind it (measured: 125-143 ms instead of 8 ms).
+
+            On: the stick lowers the receive window in forwarded TCP ACKs, so that the large
+            transfers together keep only one round trip plus DONGLE_TCPWIN_DELAY_MS worth of data
+            on the way. No packet is held, dropped or reordered. TCP only.
+
+            Adds the console command "lat" (counters) and "lat <ms>" (until reboot, 0 = off).
+
+    config DONGLE_TCPWIN_DELAY_MS
+        int "Delay that large transfers may add, in ms (0 = off until the console command lat <ms>)"
+        depends on DONGLE_TCPWIN
+        range 0 500
+        default 30
+        help
+            Lower: less delay for other connections. Too low costs throughput, because the bus runs
+            empty between the ACKs.
+
+    config DONGLE_TCPWIN_RATE_KBPS
+        int "Throughput of the tunnel in kbit/s"
+        depends on DONGLE_TCPWIN
+        range 100 1000000
+        default 4100
+        help
+            One direction, TCP payload. 4100 is what USB full speed gives when every packet crosses
+            the bus twice (docs/reports/G-product-ics.md). If the real path is slower, the delay
+            grows in proportion; if it is faster, transfers are held to this rate.
+
+endmenu

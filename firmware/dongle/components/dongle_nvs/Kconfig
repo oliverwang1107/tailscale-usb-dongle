@@ -1,0 +1,59 @@
+menu "Dongle NVS (work package nvsenc)"
+
+    config DONGLE_NVS_ENC
+        bool "Encrypted NVS, key from the HMAC peripheral"
+        depends on SOC_HMAC_SUPPORTED && !NVS_ENCRYPTION
+        default n
+        help
+            dongle_nvs_init() opens the default NVS partition encrypted (AES-XTS). The keys are derived from
+            an HMAC key in an eFuse key block, exactly as ESP-IDF's own scheme does
+            (NVS_SEC_KEY_PROTECT_USING_HMAC), but ESP-IDF's option NVS_ENCRYPTION stays off: with it,
+            nvs_flash_init() generates a key and burns it into the eFuse without asking.
+
+            This code never writes an eFuse. While the key block is empty the NVS stays plain and the status
+            line says so. The key is burnt by hand (docs/reports/K-nvsenc.md).
+
+            Protects against somebody who only reads the flash. Does not stop anybody who can run their own
+            code on the board: that needs Secure Boot and a restricted download mode.
+
+    config DONGLE_NVS_ENC_KEY_ID
+        int "eFuse key block with the HMAC key (0-5)"
+        depends on DONGLE_NVS_ENC
+        range 0 5
+        default 5
+        help
+            BLOCK_KEY5 cannot hold a flash encryption key on the ESP32-S3 (hardware bug). Using it here leaves
+            the other five for Secure Boot (up to 3 digests) and flash encryption (up to 2 blocks).
+
+    config DONGLE_NVS_ENC_MIGRATE
+        bool "Encrypt an NVS that is still plain"
+        depends on DONGLE_NVS_ENC
+        default n
+        help
+            At the first boot that finds the HMAC key. The contents stay the same. Uses the last 68 KB of the
+            OTA slot that is not running, for a few seconds. Afterwards a build without DONGLE_NVS_ENC must not
+            run on this board any more: it would mark every entry as erased (DONGLE_NVS_GUARD prevents that).
+
+    config DONGLE_NVS_GUARD
+        bool "Do not open an NVS that is not plain"
+        depends on !DONGLE_NVS_ENC
+        default n
+        help
+            For builds without encryption. ESP-IDF's nvs_flash_init() accepts an encrypted partition, finds every
+            entry invalid and marks all of them erased: the node identity is gone after one boot. With this
+            option dongle_nvs_init() looks first and returns an error instead.
+
+    config DONGLE_NVS_ENC_TEST_KEY
+        bool "INSECURE: fixed key from the source code instead of the eFuse"
+        depends on DONGLE_NVS_ENC && NVS_ENC_TEST_APP
+        default n
+        help
+            Only in firmware/nvs_enc_test, which defines NVS_ENC_TEST_APP. Encrypts with a key that anybody can
+            read here, to test everything except the HMAC peripheral without burning an eFuse.
+
+    config DONGLE_NVS_ENC_TEST_HOOK
+        bool
+        depends on DONGLE_NVS_ENC && NVS_ENC_TEST_APP
+        default y
+
+endmenu

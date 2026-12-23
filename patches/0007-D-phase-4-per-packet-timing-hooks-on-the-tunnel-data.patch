@@ -1,0 +1,257 @@
+From e2f86a5bc8e41751f731e24a4b0d37718f859197 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Tue, 22 Dec 2026 16:27:31 +0800
+Subject: [PATCH] D (phase 4): per-packet timing hooks on the tunnel data path
+
+ESP32_tail work package D, phase 4 (throughput measurement).
+
+What: with CONFIG_ML_PERF_HOOKS (new, default n) MicroLink calls
+ml_perf_hook(id, t0_us, value) at each stage of the data path:
+ml_net_io per datagram (recvfrom, copy, classify, queue) and per
+select() wake-up, the wg_rx_queue depth, overflow and waiting time,
+wg_mgr per packet, the ChaCha20-Poly1305 open and seal of each data
+packet, the hand-over of the encrypted datagram to udp_sendto and the
+whole output of one data packet. ml_rx_packet_t gets a timestamp field.
+The application provides the hook; a weak no-op is built in. With the
+option off every call compiles to nothing, so the product build is
+unchanged apart from the 8-byte field.
+
+Why: to find where the tunnel's throughput is lost before changing
+anything (docs/reports/D4-throughput.md).
+---
+ components/microlink/Kconfig                  |  9 +++++
+ .../wireguard_lwip/src/wireguardif.c          | 22 ++++++++++++
+ .../microlink/include/microlink_internal.h    |  1 +
+ components/microlink/include/ml_perf.h        | 35 +++++++++++++++++++
+ components/microlink/src/ml_net_io.c          | 10 +++++-
+ components/microlink/src/ml_wg_mgr.c          | 13 +++++++
+ 6 files changed, 89 insertions(+), 1 deletion(-)
+ create mode 100644 components/microlink/include/ml_perf.h
+
+diff --git a/components/microlink/Kconfig b/components/microlink/Kconfig
+index 1e9f259..0448e5a 100644
+--- a/components/microlink/Kconfig
++++ b/components/microlink/Kconfig
+@@ -720,4 +720,13 @@ menu "MicroLink V2 Configuration"
+ 
+     endmenu
+ 
++    config ML_PERF_HOOKS
++        bool "Per-packet timing hooks for the application (measurement builds)"
++        default n
++        help
++            ESP32_tail D (phase 4): calls ml_perf_hook(id, t0_us, value) at
++            each stage of the tunnel data path (UDP receive, queue to wg_mgr,
++            decrypt, encrypt, UDP send). The application provides the hook;
++            a weak no-op is built in. Off: the calls compile to nothing.
++
+ endmenu
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguardif.c b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+index 894bd13..c19c205 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguardif.c
++++ b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+@@ -52,6 +52,14 @@
+ #include "wireguard.h"
+ #include "crypto.h"
+ #include "lwip_compat.h"
++/* ESP32_tail D: MicroLink's timing hooks; the host unit tests build this
++ * file without MicroLink's headers, so the hooks are then compiled out. */
++#if __has_include("ml_perf.h")
++#include "ml_perf.h"
++#else
++#define ML_PERF_NOW() ((int64_t)0)
++#define ML_PERF(id, t0, v) do { (void)(t0); } while (0)
++#endif
+ 
+ #include <stdbool.h>
+ 
+@@ -345,6 +353,7 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
+ 	uint8_t sending_key[WIREGUARD_SESSION_KEY_LEN];
+ 	uint64_t counter;
+ 	uint32_t receiver;
++	int64_t perf_t0 = ML_PERF_NOW();
+ 
+ 	// Unlocked hint only (re-checked under the lock): don't allocate a pbuf
+ 	// for a peer that has no keys at all.
+@@ -429,14 +438,22 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
+ 
+ 	hdr->receiver = receiver;
+ 	U64TO8_LITTLE(hdr->counter, counter);
++	int64_t perf_t1 = ML_PERF_NOW();
+ 	wireguard_aead_encrypt(dst, dst, padded_len, NULL, 0, counter, sending_key);
+ 	crypto_zero(sending_key, sizeof(sending_key));
++	if (q) {
++		ML_PERF(ML_PERF_ENCRYPT, perf_t1, padded_len);
++	}
++	perf_t1 = ML_PERF_NOW();
+ 
+ 	WG_DEBUG("[WG_TX] Sending encrypted DATA packet: %u bytes, remote_idx=%lu",
+ 	       (unsigned)pbuf->tot_len, (unsigned long)receiver);
+ 
+ 	result = wireguardif_dest_output(netif, pbuf, &dest);
+ 	WG_DEBUG("[WG_TX] peer_output result=%d", result);
++	if (q) {
++		ML_PERF(ML_PERF_UDP_TX, perf_t1, result);
++	}
+ 
+ 	if (result == ERR_OK) {
+ 		uint32_t now = wireguard_sys_now();
+@@ -448,6 +465,9 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
+ 	}
+ 
+ 	pbuf_free(pbuf);
++	if (q) {
++		ML_PERF(ML_PERF_WG_TX, perf_t0, unpadded_len);
++	}
+ 	return result;
+ }
+ 
+@@ -842,7 +862,9 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
+ 			if (pbuf) {
+ 				// Decrypt the packet
+ 				memset(pbuf->payload, 0, pbuf->tot_len);
++				int64_t perf_t0 = ML_PERF_NOW();
+ 				bool decrypt_ok = wireguard_decrypt_packet(pbuf->payload, src, src_len, nonce, keypair);
++				ML_PERF(ML_PERF_DECRYPT, perf_t0, src_len);
+ 				WG_DEBUG("[WG_DECRYPT] result=%d, src_len=%u, nonce=%lu",
+ 				       decrypt_ok, (unsigned)src_len, (unsigned long)nonce);
+ 
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index 1cba51f..58bb98c 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -281,6 +281,7 @@ typedef struct {
+     uint16_t src_port;          /* Source port (for UDP packets) */
+     uint8_t src_pubkey[32];     /* Source peer key (for DERP packets) */
+     bool via_derp;              /* true if received via DERP, false if direct UDP */
++    int64_t t_us;               /* ESP32_tail D: when queued (CONFIG_ML_PERF_HOOKS), else 0 */
+ } ml_rx_packet_t;
+ 
+ /* Coordination command */
+diff --git a/components/microlink/include/ml_perf.h b/components/microlink/include/ml_perf.h
+new file mode 100644
+index 0000000..f458d0f
+--- /dev/null
++++ b/components/microlink/include/ml_perf.h
+@@ -0,0 +1,35 @@
++/*
++ * ESP32_tail D (phase 4): timing hooks on the tunnel data path, for
++ * measurement builds (CONFIG_ML_PERF_HOOKS). Off, every call compiles to
++ * nothing. The application defines ml_perf_hook(); a weak no-op is in
++ * ml_wg_mgr.c. t0_us != 0: the stage took now - t0_us; t0_us == 0: value
++ * is the sample itself (queue depth, batch size).
++ */
++#pragma once
++
++#include <stdint.h>
++#include "sdkconfig.h"
++
++enum {
++    ML_PERF_NETIO_PKT,  /* ml_net_io: recvfrom + copy + classify + queue, per datagram */
++    ML_PERF_NETIO_BATCH,/* ml_net_io: datagrams drained per select() wake-up (value) */
++    ML_PERF_WGQ_DEPTH,  /* wg_rx_queue depth when a packet is queued (value) */
++    ML_PERF_WGQ_FULL,   /* wg_rx_queue full: packet dropped (value 1) */
++    ML_PERF_WGQ_WAIT,   /* time in wg_rx_queue */
++    ML_PERF_WG_RX,      /* wg_mgr per packet: pbuf copy, decrypt, checks, netif->input */
++    ML_PERF_DECRYPT,    /* ChaCha20-Poly1305 open of one data packet */
++    ML_PERF_WG_TX,      /* wireguardif output per data packet: pbuf, copy, encrypt, send */
++    ML_PERF_ENCRYPT,    /* ChaCha20-Poly1305 seal of one data packet */
++    ML_PERF_UDP_TX,     /* hand-over of the encrypted datagram (udp_sendto ... uplink); value = err_t */
++    ML_PERF_N
++};
++
++#ifdef CONFIG_ML_PERF_HOOKS
++#include "esp_timer.h"
++void ml_perf_hook(int id, int64_t t0_us, int32_t value);
++#define ML_PERF_NOW() esp_timer_get_time()
++#define ML_PERF(id, t0, v) ml_perf_hook((id), (t0), (int32_t)(v))
++#else
++#define ML_PERF_NOW() ((int64_t)0)
++#define ML_PERF(id, t0, v) do { (void)(t0); } while (0)
++#endif
+diff --git a/components/microlink/src/ml_net_io.c b/components/microlink/src/ml_net_io.c
+index 7a26a98..d558736 100644
+--- a/components/microlink/src/ml_net_io.c
++++ b/components/microlink/src/ml_net_io.c
+@@ -14,6 +14,7 @@
+  */
+ 
+ #include "microlink_internal.h"
++#include "ml_perf.h"
+ #include "esp_log.h"
+ #include "lwip/sockets.h"
+ #include "lwip/netdb.h"
+@@ -88,7 +89,10 @@ static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
+         }
+         break;
+     case PKT_WIREGUARD:
++        pkt.t_us = ML_PERF_NOW();
++        ML_PERF(ML_PERF_WGQ_DEPTH, 0, uxQueueMessagesWaiting(ml->wg_rx_queue));
+         if (xQueueSend(ml->wg_rx_queue, &pkt, 0) != pdTRUE) {
++            ML_PERF(ML_PERF_WGQ_FULL, 0, 1);
+             free(data);
+         } else {
+             ml_wg_mgr_wake(ml);
+@@ -157,7 +161,9 @@ void ml_net_io_task(void *arg) {
+          * of each packet. Bounded so one busy socket cannot starve the rest
+          * of the loop. */
+         if (ml->disco_sock4 >= 0 && FD_ISSET(ml->disco_sock4, &read_fds)) {
+-            for (int drained = 0; drained < 32; drained++) {
++            int drained = 0;
++            for (; drained < 32; drained++) {
++                int64_t perf_t0 = ML_PERF_NOW();
+                 struct sockaddr_in src_addr;
+                 socklen_t addr_len = sizeof(src_addr);
+                 int n = ml_recvfrom(ml->disco_sock4, udp_buf, sizeof(udp_buf),
+@@ -170,7 +176,9 @@ void ml_net_io_task(void *arg) {
+                 uint32_t src_ip = ntohl(src_addr.sin_addr.s_addr);
+                 uint16_t src_port = ntohs(src_addr.sin_port);
+                 route_udp_packet(ml, pkt_data, n, src_ip, src_port);
++                ML_PERF(ML_PERF_NETIO_PKT, perf_t0, n);
+             }
++            ML_PERF(ML_PERF_NETIO_BATCH, 0, drained);
+         }
+ 
+         /* Process STUN socket (IPv4) */
+diff --git a/components/microlink/src/ml_wg_mgr.c b/components/microlink/src/ml_wg_mgr.c
+index e239c6a..479d43e 100644
+--- a/components/microlink/src/ml_wg_mgr.c
++++ b/components/microlink/src/ml_wg_mgr.c
+@@ -13,6 +13,7 @@
+  */
+ 
+ #include "microlink_internal.h"
++#include "ml_perf.h"
+ #include "ml_filter.h"
+ #include "ml_nat66.h"
+ #include "ml_config_httpd.h"
+@@ -2127,7 +2128,18 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
+  * WireGuard Packet Processing
+  * ========================================================================== */
+ 
++#ifdef CONFIG_ML_PERF_HOOKS
++/* ESP32_tail D: replaced by the application's ml_perf_hook() */
++__attribute__((weak)) void ml_perf_hook(int id, int64_t t0_us, int32_t value) {
++    (void)id; (void)t0_us; (void)value;
++}
++#endif
++
+ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
++    int64_t perf_t0 = ML_PERF_NOW();
++    if (pkt->t_us) {
++        ML_PERF(ML_PERF_WGQ_WAIT, pkt->t_us, pkt->len);
++    }
+     ESP_LOGD(TAG, "WG RX: %d bytes, via_derp=%d, type=%d, from=%02x%02x%02x%02x",
+              (int)pkt->len, pkt->via_derp,
+              pkt->len >= 4 ? pkt->data[0] : -1,
+@@ -2168,6 +2180,7 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
+ 
+     /* Call WG RX handler — pbuf is PBUF_RAM so data survives async delivery */
+     wireguardif_network_rx(device, NULL, p, &addr, pkt->src_port);
++    ML_PERF(ML_PERF_WG_RX, perf_t0, pkt->len);
+ }
+ 
+ /* ============================================================================
+-- 
+2.49.0.windows.1
+

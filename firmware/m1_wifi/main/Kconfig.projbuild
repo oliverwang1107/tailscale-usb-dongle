@@ -1,0 +1,16 @@
+menu "M1 Wi-Fi test app"
+
+    config M1_HOSTNAME
+        string "Hostname on the tailnet"
+        default "esp32-tail-dev"
+
+    config M1_UDP_ECHO_PORT
+        int "UDP echo port on the tailnet address"
+        default 9000
+
+    config M1_PING_ONLINE_PEERS
+        int "How many online peers to ping each minute"
+        default 2
+        range 0 8
+
+endmenu

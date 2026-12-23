@@ -1,0 +1,3 @@
+# Image left on board C: BENCH mode, no dead-man timer (CDC "download" and the 1200-baud touch shown to work),
+# crash counter on, NTB 3 x 3200 (component default)
+CONFIG_USB_RECOVERY_TIMER_S=0

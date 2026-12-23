@@ -1,0 +1,71 @@
+# Work package D (dongle). Copied from firmware/m1_wifi: partition table, flash layout and
+# hostname must stay as board A registered them. Changes for D are at the end.
+# Base values come from MicroLink examples/basic_connect/sdkconfig.defaults (MIT, commit ebfd26a).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# D11: 20 = Hong Kong (derpmap/default, 2026-12-21). Median TCP connect time from this site:
+# Hong Kong 31 ms, Tokyo 42-60 ms, Singapore 80-88 ms.
+CONFIG_ML_DERP_REGION=20
+
+# lwIP
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_SO_RCVBUF=y
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+
+# Noise control protocol
+CONFIG_MBEDTLS_CHACHA20_C=y
+CONFIG_MBEDTLS_POLY1305_C=y
+CONFIG_MBEDTLS_CHACHAPOLY_C=y
+CONFIG_MBEDTLS_HKDF_C=y
+
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096
+# Needed for the stack high-water-mark table
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+
+# Wi-Fi
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
+
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+# The test schedule in main.c nests a little deeper than m1_wifi (3584 there, 1248 left)
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+
+# ---- Work package D ----
+# D21: lwIP thread (tiT) stack. Board A had 1056 bytes left of 3072 before forwarding and NAPT.
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=6144
+# D4: forwarding and NAPT, for the USB NCM side in phase 2. On now to see the memory cost early.
+# MicroLink enables NAPT on its WG netif only when routes are advertised (none here).
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y
+# MicroLink patch 0006: first STUN probe to a region-20 (D11) node; later probes use the DERPMap.
+CONFIG_ML_STUN_BOOTSTRAP_HOST="derp20d.tailscale.com"
+# D8 (patch 0005): on by default; does nothing while Wi-Fi runs (phase 1).
+CONFIG_ML_HW_ENTROPY_WITHOUT_WIFI=y
+
+# ---- Work package D, phase 2 (USB NCM + NAPT) ----
+# Options of B's USB component come from firmware/m2_ncm/components/usb_ncm_netif/sdkconfig.usb_ncm
+# (CMakeLists.txt adds it). D25: CONFIG_LWIP_TCPIP_CORE_LOCKING_INPUT stays off (dongle_fwd.c checks).
+# A hung task must end in a reset, so that usb_recovery's crash counter can take the board to download mode.
+CONFIG_ESP_TASK_WDT_PANIC=y
+# Counters for the console: NAPT table use, lwIP drops
+CONFIG_LWIP_STATS=y
+
+# Phase 4 (docs/reports/D4-throughput.md), kept changes only. Both profiles.
+# M1: mbedTLS (the TLS sessions to the control server and DERP) allocates from PSRAM, not internal RAM. Was
+# internal (ESP-IDF default): with the crypto in IRAM the internal heap went down to 20 KB under load on board A,
+# below the USB receive hold-back threshold (CONFIG_USB_NCM_RX_MIN_FREE_HEAP + frame).
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+# C4: 32 KB instruction cache instead of 16 KB (16 KB more SRAM for the cache). Board A, same session: tunnel
+# download 6.63 -> 7.36 Mbit/s (now limited by USB), CPU busy per core 70/84 % -> 51/61 % at the higher rate.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+# C3: lwIP UDP socket receive mailbox 6 -> 16. The tunnel's single UDP socket (MicroLink's port 51820) overflowed
+# in bursts: board A, 10 s upload, 209 datagrams (the peer's ACKs) dropped there -> 3; download 5 -> 0.
+# Throughput within the run-to-run spread (kept for the drop counts; docs/reports/D4-throughput.md).
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=16

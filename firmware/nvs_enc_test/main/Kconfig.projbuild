@@ -1,0 +1,9 @@
+config NVS_ENC_TEST_APP
+    bool
+    default y
+    help
+        Exists only here. components/dongle_nvs offers its insecure test key and its test hook only with it.
+
+config NVS_ENC_TEST_FORBIDDEN_MAC
+    string "Base MAC of the board that must never run this"
+    default "d8:3b:da:00:00:a0"

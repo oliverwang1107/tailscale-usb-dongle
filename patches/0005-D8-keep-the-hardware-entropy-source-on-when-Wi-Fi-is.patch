@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Mon, 21 Dec 2026 06:30:31 +0800
+Subject: [PATCH 5/6] D8: keep the hardware entropy source on when Wi-Fi is not
+ running
+
+ESP32_tail work package D, decision D8 (docs/PLAN.md).
+
+What: new Kconfig option CONFIG_ML_HW_ENTROPY_WITHOUT_WIFI (default y).
+At the start of microlink_init(), before the first key is loaded or made,
+MicroLink checks whether the Wi-Fi driver runs (esp_wifi_get_mode). If it
+does not, or the chip has no Wi-Fi of its own, it calls
+bootloader_random_enable() and never turns it off. If Wi-Fi runs, nothing
+changes. Adds bootloader_support to the component's requirements.
+
+Why: esp_fill_random() gives true random numbers only while a radio runs
+or the bootloader entropy source is on. Work package A found that MicroLink
+draws random numbers not only for its long-term keys but on every Noise
+control connection, every WireGuard handshake (about every 2 minutes) and
+every DISCO message, so on the dongle (uplink over USB NCM, no Wi-Fi) the
+entropy source must stay on for the whole run, not just at key generation.
+The decision is taken at run time because Kconfig cannot know whether the
+application starts Wi-Fi.
+
+Caveat (also in the help text): the entropy source uses the SAR ADC; Wi-Fi,
+Bluetooth or the ADC must not be started after microlink_init() while it is
+on.
+---
+ components/microlink/CMakeLists.txt  |  1 +
+ components/microlink/Kconfig         | 21 +++++++++++++++++++
+ components/microlink/src/microlink.c | 30 ++++++++++++++++++++++++++++
+ 3 files changed, 52 insertions(+)
+
+diff --git a/components/microlink/CMakeLists.txt b/components/microlink/CMakeLists.txt
+index d949208..a3c143d 100644
+--- a/components/microlink/CMakeLists.txt
++++ b/components/microlink/CMakeLists.txt
+@@ -59,6 +59,7 @@ set(REQUIRES
+     esp_driver_tsens
+     esp_http_server
+     app_update
++    bootloader_support
+     esp_app_format
+     vfs
+ )
+diff --git a/components/microlink/Kconfig b/components/microlink/Kconfig
+index 71ee2ad..18d65fe 100644
+--- a/components/microlink/Kconfig
++++ b/components/microlink/Kconfig
+@@ -68,6 +68,27 @@ menu "MicroLink V2 Configuration"
+             N (code): ...`, printed once the initial MapResponse is parsed) -
+             e.g. 4 = Frankfurt, 14 = Amsterdam, 18 = Paris.
+ 
++    config ML_HW_ENTROPY_WITHOUT_WIFI
++        bool "Keep the hardware entropy source on when Wi-Fi is not running"
++        default y
++        help
++            ESP32_tail D8. esp_fill_random() only gives true random numbers
++            while a radio (Wi-Fi or Bluetooth) runs, or while the bootloader's
++            entropy source (bootloader_random_enable) is on. MicroLink draws
++            random numbers for its long-term keys and on every control
++            connection (Noise ephemeral), WireGuard handshake and DISCO
++            message, so on a device whose uplink is not Wi-Fi (Ethernet, USB
++            NCM, cellular) the entropy source has to stay on for the whole run.
++
++            With this option, microlink_init() checks whether the Wi-Fi driver
++            is running. If it is not (or the chip has no Wi-Fi of its own), it
++            turns the entropy source on and never turns it off. If it is, the
++            radio already feeds the RNG and nothing is changed.
++
++            The entropy source uses the SAR ADC: do not start Wi-Fi, Bluetooth
++            or the ADC after microlink_init() while this is on (call
++            bootloader_random_disable() first).
++
+     config ML_PRIORITY_PEER_IP
+         string "Priority peer VPN IP"
+         default ""
+diff --git a/components/microlink/src/microlink.c b/components/microlink/src/microlink.c
+index 3dce3a1..8fde2ba 100644
+--- a/components/microlink/src/microlink.c
++++ b/components/microlink/src/microlink.c
+@@ -11,6 +11,7 @@
+ #include "ml_at_validate.h"
+ #include "esp_log.h"
+ #include "esp_random.h"
++#include "bootloader_random.h"
+ #include "esp_timer.h"
+ #include "esp_mac.h"
+ #include "esp_wifi.h"
+@@ -42,6 +43,30 @@ static const char *TAG = "microlink";
+ /* X25519 from x25519.h */
+ #include "x25519.h"
+ 
++/* ============================================================================
++ * Entropy (ESP32_tail D8, see CONFIG_ML_HW_ENTROPY_WITHOUT_WIFI)
++ * ========================================================================== */
++
++#if CONFIG_ML_HW_ENTROPY_WITHOUT_WIFI
++/* Called before the first random number is drawn. Once on, the entropy source
++ * stays on until reset: every handshake, control connection and DISCO
++ * message needs fresh randomness, not only key generation. */
++static void ml_entropy_keep_on(void) {
++    static bool s_on;
++    if (s_on) return;
++#if CONFIG_ESP_WIFI_ENABLED
++    wifi_mode_t mode;
++    if (esp_wifi_get_mode(&mode) == ESP_OK) {
++        ESP_LOGI(TAG, "Wi-Fi driver running: the radio feeds the RNG, entropy source left off (D8)");
++        return;
++    }
++#endif
++    bootloader_random_enable();
++    s_on = true;
++    ESP_LOGI(TAG, "Wi-Fi not running: hardware entropy source on for the whole run (D8)");
++}
++#endif
++
+ /* ============================================================================
+  * Key Management (loaded once at init, read-only after)
+  * ========================================================================== */
+@@ -414,6 +439,11 @@ microlink_t *microlink_init(const microlink_config_t *config) {
+     /* Free any earlier context whose tasks have exited since its destroy */
+     ml_reap_orphans();
+ 
++#if CONFIG_ML_HW_ENTROPY_WITHOUT_WIFI
++    /* ESP32_tail D8: before load_or_generate_keys() draws the first key */
++    ml_entropy_keep_on();
++#endif
++
+     /* Tailnet packet filter (ACLs), see ml_filter.h */
+ #if defined(CONFIG_ML_PACKET_FILTER_ENFORCE)
+     ml_filter_init(ML_FILTER_MODE_ENFORCE);

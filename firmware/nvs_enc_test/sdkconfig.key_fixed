@@ -1,0 +1,2 @@
+# INSECURE: encrypts with a public key. No eFuse involved.
+CONFIG_DONGLE_NVS_ENC_TEST_KEY=y

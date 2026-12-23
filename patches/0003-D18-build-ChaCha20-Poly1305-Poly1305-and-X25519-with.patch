@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Mon, 21 Dec 2026 06:28:23 +0800
+Subject: [PATCH 3/6] D18: build ChaCha20(-Poly1305), Poly1305 and X25519 with
+ -O3
+
+ESP32_tail work package D, decision D18 (docs/PLAN.md).
+
+What: in components/microlink/CMakeLists.txt, chacha20.c,
+chacha20poly1305.c, poly1305-donna.c and x25519.c get -O3 instead of -O2.
+blake2s.c and nacl_box.c stay at -O2. The crypto code itself is unchanged.
+The host known-answer test (test_crypto_kat) is now also built at -O3.
+
+Why: work package E measured these files on an ESP32-S3 at 240 MHz
+(docs/reports/E-crypto.md): encrypting a 1280-byte packet 90,818 -> 69,533
+cycles (-23%), one side's handshake X25519 work 61.3 -> 44.5 ms, for about
+18 KB more flash. Encryption is not the bottleneck (USB is), so the
+implementation is kept and only the flags change.
+---
+ components/microlink/CMakeLists.txt | 15 ++++++++++++++-
+ test/host/CMakeLists.txt            |  4 +++-
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/components/microlink/CMakeLists.txt b/components/microlink/CMakeLists.txt
+index a867393..d949208 100644
+--- a/components/microlink/CMakeLists.txt
++++ b/components/microlink/CMakeLists.txt
+@@ -101,6 +101,19 @@ endif()
+ # code: build them with -O2 whatever the project-wide level is (-Os in the
+ # examples, -Og by default). Only a -O0 debugging build is left alone.
+ # test/host/test_crypto_kat.c checks the WireGuard crypto at -O2 and -Os.
++#
++# ESP32_tail D18 (docs/PLAN.md, docs/reports/E-crypto.md): ChaCha20,
++# ChaCha20-Poly1305, Poly1305 and X25519 at -O3 instead. Measured on an
++# ESP32-S3 at 240 MHz: 1280-byte packet 90,818 -> 69,533 cycles (-23%),
++# handshake X25519 61.3 -> 44.5 ms, about 18 KB more flash. BLAKE2s and
++# nacl_box stay at -O2 (not measured). test_crypto_kat now also runs at -O3.
++set(WG_CRYPTO_O3
++    "${WG_DIR}/crypto/refc/chacha20.c"
++    "${WG_DIR}/crypto/refc/chacha20poly1305.c"
++    "${WG_DIR}/crypto/refc/poly1305-donna.c"
++    "${WG_DIR}/crypto/refc/x25519.c"
++)
+ if(NOT CONFIG_COMPILER_OPTIMIZATION_NONE)
+-    set_source_files_properties(src/nacl_box.c ${WG_CRYPTO} PROPERTIES COMPILE_OPTIONS "-O2")
++    set_source_files_properties(src/nacl_box.c "${WG_DIR}/crypto/refc/blake2s.c" PROPERTIES COMPILE_OPTIONS "-O2")
++    set_source_files_properties(${WG_CRYPTO_O3} PROPERTIES COMPILE_OPTIONS "-O3")
+ endif()
+diff --git a/test/host/CMakeLists.txt b/test/host/CMakeLists.txt
+index 3142b28..2acd7fb 100644
+--- a/test/host/CMakeLists.txt
++++ b/test/host/CMakeLists.txt
+@@ -85,6 +85,8 @@ add_test(NAME at_validate COMMAND test_at_validate)
+ # Crypto known-answer tests (RFC 7748 / 8439 / 7693 + NaCl box). The firmware
+ # compiles these sources with -O2 and the rest with -Os, so build the test at
+ # both levels: optimiser-sensitive UB in the vendored crypto fails here first.
++# ESP32_tail D18: and at -O3, which the firmware now uses for ChaCha20,
++# Poly1305 and X25519.
+ set(CRYPTO_SRC
+   ${WG_SRC}/crypto/refc/x25519.c
+   ${WG_SRC}/crypto/refc/chacha20.c
+@@ -96,7 +98,7 @@ set(CRYPTO_SRC
+ # Same GCC false positive the component CMakeLists silences
+ set_source_files_properties(${WG_SRC}/crypto/refc/x25519.c
+   PROPERTIES COMPILE_OPTIONS -Wno-stringop-overread)
+-foreach(opt O2 Os)
++foreach(opt O2 Os O3)
+   add_executable(test_crypto_kat_${opt} test_crypto_kat.c ${CRYPTO_SRC})
+   target_compile_options(test_crypto_kat_${opt} PRIVATE -${opt})
+   target_include_directories(test_crypto_kat_${opt} PRIVATE

@@ -1,0 +1,122 @@
+menu "Dongle (work package D)"
+
+    choice DONGLE_PROFILE
+        prompt "Build profile"
+        default DONGLE_PROFILE_TEST
+        config DONGLE_PROFILE_TEST
+            bool "test (D27): Wi-Fi uplink, USB bench subnet with our own DHCP server"
+        config DONGLE_PROFILE_PRODUCT
+            bool "product (D9): no Wi-Fi, USB static address, the host shares its connection"
+    endchoice
+
+    config DONGLE_PROFILE_NAME
+        string
+        default "test" if DONGLE_PROFILE_TEST
+        default "product"
+
+    config DONGLE_HOSTNAME
+        string "Hostname of the board with DONGLE_HOSTNAME_MAC"
+        default "esp32-tail-dev"
+        help
+            Board A registered with this name (firmware/m1_wifi); it must keep it.
+
+    config DONGLE_HOSTNAME_MAC
+        string "Base MAC of the board that uses DONGLE_HOSTNAME"
+        default "d8:3b:da:00:00:a0"
+
+    config DONGLE_HOSTNAME_PREFIX
+        string "Hostname prefix for any other board (followed by the last 3 MAC bytes)"
+        default "esp32-tail-"
+
+    config DONGLE_REGISTER_NEW_NODE
+        bool "Register a board that has no node key in NVS without asking"
+        default n
+        help
+            Off: a board without a node key keeps USB and the console running but does not
+            contact the control server until the console command "register" is given. The
+            auth key may work only once.
+
+    config DONGLE_HEALTH_EVERY_S
+        int "Seconds between the health lines on the console"
+        range 10 86400
+        default 300 if DONGLE_PROFILE_PRODUCT
+        default 30
+        help
+            About 1.5 KB each time. The command "st" prints them at once. Longer in the
+            product: with a console program open, every line is USB traffic that keeps the
+            host busy.
+
+    config DONGLE_UPLINK_WATCH
+        bool "Watch the uplink and reconnect as soon as it is back or has changed"
+        depends on DONGLE_PROFILE_PRODUCT
+        default y
+        help
+            components/dongle_link: a 40-byte STUN request to the servers MicroLink already
+            uses, every 5 s.
+
+    config DONGLE_REKEY_EXPIRED
+        bool "Replace the node key when the control plane says it has expired"
+        depends on DONGLE_PROFILE_PRODUCT
+        default y
+        help
+            Without an auth key (D36) only a new login helps, and that needs a new node key.
+            Removes wg_private and wg_public from the NVS namespace "microlink", nothing else,
+            and restarts; the console then shows the login page. Off: MicroLink keeps asking
+            with the old key, which helps only if an admin extends it.
+
+    config DONGLE_TEST_FAULTS
+        bool "Console command \"crash [more boots] [early]\" (tests only)"
+        default n
+
+    config DONGLE_PING_TARGET
+        string "Tailnet address the console command sping uses"
+        default "100.101.102.103"
+        help
+            If this peer is offline, the first online peer is used.
+
+    config DONGLE_BENCH_HOST_IP
+        string "Address the DHCP server hands to the host"
+        depends on DONGLE_PROFILE_TEST
+        default "192.168.78.2"
+
+    choice DONGLE_DHCP_ROUTE
+        prompt "Route 100.64.0.0/10 via the stick, sent by DHCP"
+        depends on DONGLE_PROFILE_TEST
+        default DONGLE_DHCP_ROUTE_NONE
+        config DONGLE_DHCP_ROUTE_NONE
+            bool "none (the host gets no route)"
+        config DONGLE_DHCP_ROUTE_121
+            bool "option 121 (RFC 3442)"
+        config DONGLE_DHCP_ROUTE_249
+            bool "option 249 (Microsoft)"
+        config DONGLE_DHCP_ROUTE_BOTH
+            bool "options 121 and 249"
+    endchoice
+
+    config DONGLE_PERF
+        bool "Throughput measurement (console: perf start | perf show | prio <task> <n>)"
+        depends on DONGLE_PROFILE_TEST
+        default n
+        help
+            Phase 4 (docs/reports/D4-throughput.md): CPU time per task and core, time per packet in
+            each stage of the data path, lwIP mailbox fill. Needs FreeRTOS run-time stats and
+            CONFIG_ML_PERF_HOOKS (MicroLink patch 0007); sdkconfig.profile_test sets all three.
+            Never in the product.
+
+    config DONGLE_DHCP_MTU
+        int "Interface MTU offered by DHCP (option 26), 0 = not offered"
+        depends on DONGLE_PROFILE_TEST
+        default 0
+        range 0 1500
+        help
+            D30 asked for 1280; the console command "mtu <n>" offers it until reboot, to check
+            whether a host applies it (docs/reports/D3-mtu.md). The USB link's own MTU stays
+            1500 (the product profile carries the encrypted packets over it).
+
+    config DONGLE_DHCP_LEASE_S
+        int "DHCP lease time in seconds"
+        depends on DONGLE_PROFILE_TEST
+        default 3600
+        range 120 86400
+
+endmenu

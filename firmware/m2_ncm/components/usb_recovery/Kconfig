@@ -1,0 +1,49 @@
+menu "USB recovery (way back to ROM download mode)"
+    config USB_RECOVERY_TIMER_S
+        int "Enter ROM download mode this many seconds after boot (0 = off)"
+        range 0 86400
+        default 180
+        help
+            Dead-man timer for development. usb_recovery_timer_set() can extend
+            or stop it at run time. Set to 0 only after the CDC command has been
+            shown to work on the board.
+
+    config USB_RECOVERY_CRASH_LIMIT
+        int "Crashes in a row before download mode, or before the first wait (0 = off)"
+        range 0 20
+        default 3
+
+    config USB_RECOVERY_CRASH_BACKOFF
+        bool "Keep restarting after repeated crashes, with longer and longer waits"
+        default n
+        help
+            For a product: from USB_RECOVERY_CRASH_LIMIT crashes in a row on, the
+            board does not go to ROM download mode (where it stays until it is
+            re-plugged) but waits before it starts what may have crashed:
+            USB_RECOVERY_BACKOFF_FIRST_S, twice that, and so on up to
+            USB_RECOVERY_BACKOFF_MAX_S.
+
+            If the host had the USB device running in the boot that crashed, the
+            application starts USB and does the waiting itself
+            (usb_recovery_backoff_left_s), so the console command "download"
+            works meanwhile. If not, the wait happens in usb_recovery_init() with
+            the port given back to USB-Serial-JTAG, where esptool can enter
+            download mode without the BOOT button.
+
+    config USB_RECOVERY_BACKOFF_FIRST_S
+        int "First wait in seconds"
+        depends on USB_RECOVERY_CRASH_BACKOFF
+        range 1 600
+        default 10
+
+    config USB_RECOVERY_BACKOFF_MAX_S
+        int "Longest wait in seconds"
+        depends on USB_RECOVERY_CRASH_BACKOFF
+        range 1 3600
+        default 600
+
+    config USB_RECOVERY_HEALTHY_S
+        int "Uptime in seconds after which the crash count is cleared"
+        range 5 3600
+        default 60
+endmenu

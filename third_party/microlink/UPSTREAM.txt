@@ -1,0 +1,6 @@
+Project : MicroLink v2.3.0
+URL     : https://github.com/CamM2325/microlink
+Commit  : ebfd26ac770422f84492756efc298a11363d0f30
+Copied  : 2026-12-21, with `git archive` of that commit (no .git). Only this file was added.
+Licences: LICENSE (MIT), components/microlink/LICENSE, components/microlink/components/wireguard_lwip/LICENSE (BSD-3-Clause), x25519-license.txt
+Changes : none in place unless a file exists in ../../patches/

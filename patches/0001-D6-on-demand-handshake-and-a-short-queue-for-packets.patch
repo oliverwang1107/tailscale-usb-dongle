@@ -1,0 +1,1075 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Mon, 21 Dec 2026 06:26:33 +0800
+Subject: [PATCH 1/6] D6: on-demand handshake and a short queue for packets
+ without a session
+
+ESP32_tail work package D, decision D6 (docs/PLAN.md).
+
+What: when wireguardif's output path finds no usable keypair for the
+destination peer, it no longer just returns ERR_CONN (upstream
+wireguardif.c:355, the packet was lost). It now
+- keeps a private copy of the packet in a small queue: at most 4 packets
+  per peer and 8 in all, each for at most 5 s (WIREGUARD_PENDING_*); when
+  full, the oldest packet is dropped. The queue is sent, in order, as soon as
+  the peer can send: on the handshake response (initiator), on the first
+  data packet (responder), or by the periodic sweep. It is freed with the
+  peer and with the device;
+- calls a new no_session_fn (wireguardif_set_no_session_cb) at most once a
+  second per peer, and not within a second of any initiation to that peer
+  (a new request would restart that handshake and void an answer still on
+  its way, which normally takes one round trip). MicroLink's callback posts
+  ML_PEER_REQ_HANDSHAKE for the destination (non-blocking), the same
+  request microlink_tcp_connect() uses. wireguard-go waits REKEY_TIMEOUT
+  (5 s) after an initiation; 1 s is used here because MicroLink's own
+  direct-path initiations often go unanswered by a Tailscale peer that has
+  us trimmed, while the request (DERP + CallMeMaybe) wakes it (board A:
+  direct-path initiation unanswered, request 2 s later answered at once);
+- counts all of it (struct wireguard_stats, wireguardif_get_stats(),
+  ml_wg_mgr_get_stats()), plus handshake initiations and completed
+  handshakes as initiator and responder.
+The queued packet is reported as sent (ERR_OK), as etharp does while it
+resolves an address.
+
+Why queue instead of drop: the first packet of a flow is usually the one
+that finds no session; for TCP that is the SYN, whose first retransmission
+comes 1-3 s later. A handshake normally takes well under a second, so a
+few packets for a few seconds carry it across, and memory stays bounded
+(8 x at most 1280 bytes).
+
+Limits: the request needs the destination to be the peer's tailnet IPv4
+address (MicroLink looks the peer up by it). IPv6 or other destinations are
+still queued and go out if the session comes up by other means.
+
+Test: test/host/test_wg_ondemand.c (queue, one request, flush in order as
+initiator and as responder, per-peer and total limits, expiry, removal).
+---
+ .../components/wireguard_lwip/src/wireguard.h |  46 ++
+ .../wireguard_lwip/src/wireguardif.c          | 269 ++++++++++-
+ .../wireguard_lwip/src/wireguardif.h          |   8 +
+ .../microlink/include/microlink_internal.h    |  12 +
+ components/microlink/src/ml_wg_mgr.c          |  40 ++
+ test/host/CMakeLists.txt                      |  16 +
+ test/host/test_wg_ondemand.c                  | 452 ++++++++++++++++++
+ 7 files changed, 840 insertions(+), 3 deletions(-)
+ create mode 100644 test/host/test_wg_ondemand.c
+
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguard.h b/components/microlink/components/wireguard_lwip/src/wireguard.h
+index cba90bf..385acb1 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguard.h
++++ b/components/microlink/components/wireguard_lwip/src/wireguard.h
+@@ -106,6 +106,42 @@ typedef err_t (*wireguard_udp_output_fn)(uint32_t dest_ip, uint16_t dest_port, c
+  * can take it as-is. */
+ typedef err_t (*wireguard_udp_output_pbuf_fn)(uint32_t dest_ip, uint16_t dest_port, struct pbuf *q, void *ctx);
+ 
++// ESP32_tail D6: called on the output path (tcpip_thread) when a packet for
++// peer_index finds no session it can be sent with. dst is the packet's inner
++// destination. Must not block: post a request to whoever drives handshakes.
++// wireguardif rate-limits the calls per peer and keeps the packet meanwhile.
++typedef void (*wireguard_no_session_fn)(void *ctx, uint8_t peer_index, const ip_addr_t *dst);
++
++// ESP32_tail D6: packets waiting for a session. A private copy of each packet
++// is kept for at most WIREGUARD_PENDING_MAX_MS, at most
++// WIREGUARD_PENDING_PER_PEER per peer and WIREGUARD_PENDING_PKTS in all; when
++// full, the oldest packet goes. Enough for a TCP SYN or a few pings across one
++// handshake, which normally takes well under a second.
++#define WIREGUARD_PENDING_PKTS		(8)
++#define WIREGUARD_PENDING_PER_PEER	(4)
++#define WIREGUARD_PENDING_MAX_MS	(5000)
++// ESP32_tail D6: at most one handshake request per peer per this many ms
++#define WIREGUARD_NO_SESSION_ASK_MS	(1000)
++
++struct wireguard_pending_pkt {
++	struct pbuf *p;			// NULL: free slot
++	uint32_t millis;		// when it was queued
++	uint32_t seq;			// queue order
++	uint8_t peer_index;
++};
++
++// ESP32_tail D6/D22: counters, read with wireguardif_get_stats()
++struct wireguard_stats {
++	uint32_t ondemand_requests;	// D6: handshake requests made from the output path
++	uint32_t pending_queued;	// D6: packets queued while waiting for a session
++	uint32_t pending_sent;		// D6: queued packets sent once the session was up
++	uint32_t pending_dropped;	// D6: queued packets dropped (too old, queue full, peer removed, send failed)
++	uint32_t no_session_dropped;	// D6: packets dropped at once (no memory for the copy)
++	uint32_t hs_initiations;	// handshake initiations sent
++	uint32_t hs_initiator_done;	// sessions started as initiator
++	uint32_t hs_responder_done;	// sessions started as responder
++};
++
+ struct wireguard_keypair {
+ 	bool valid;
+ 	bool initiator; // Did we initiate this session (send the initiation packet rather than sending the response packet)
+@@ -250,6 +286,16 @@ struct wireguard_device {
+ 	wireguard_ip_note_fn tx_note_fn;
+ 	void *filter_ctx;
+ 
++	// ESP32_tail D6: see wireguard_no_session_fn. no_session_millis is only
++	// touched on the output path; pending[] and pending_n under the state lock.
++	wireguard_no_session_fn no_session_fn;
++	void *no_session_ctx;
++	uint32_t no_session_millis[WIREGUARD_MAX_PEERS];
++	struct wireguard_pending_pkt pending[WIREGUARD_PENDING_PKTS];
++	uint32_t pending_seq;
++	uint8_t pending_n;
++	struct wireguard_stats stats;
++
+ 	bool valid;
+ };
+ 
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguardif.c b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+index edd84a9..168ae13 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguardif.c
++++ b/components/microlink/components/wireguard_lwip/src/wireguardif.c
+@@ -455,6 +455,204 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
+ 	return result;
+ }
+ 
++/*
++ * ESP32_tail D6 (docs/PLAN.md): a packet for a peer without a session.
++ *
++ * Upstream dropped it (ERR_CONN above): a packet routed or sent straight
++ * through lwIP never started a handshake, only MicroLink's own TCP/UDP API
++ * asked for one. Now the packet is copied into a short queue and the owner's
++ * no_session_fn is asked for a handshake, at most once per
++ * WIREGUARD_NO_SESSION_ASK_MS (1 s) per peer, and not within that time of
++ * any initiation to the peer (asking again would restart that handshake and
++ * void an answer still on its way; it normally takes one round trip, far
++ * below a second). wireguard-go waits REKEY_TIMEOUT (5 s) here instead, but
++ * MicroLink's own initiations (DISCO direct path, periodic retries) often go
++ * unanswered by a Tailscale peer that has us trimmed, while the request
++ * (DERP + CallMeMaybe) wakes it: seen on board A, where a direct-path
++ * initiation got no answer and the request 2 s later got a session at once.
++ * The queue is sent
++ * as soon as the peer can send (handshake response, or the first data packet
++ * when we were the responder), and anything older than
++ * WIREGUARD_PENDING_MAX_MS is dropped by the periodic sweep.
++ *
++ * pending[] and pending_n are under the state lock; the pbufs are allocated,
++ * sent and freed outside it.
++ */
++#define WG_STAT_INC(device, field) __atomic_fetch_add(&(device)->stats.field, 1, __ATOMIC_RELAXED)
++
++static bool wg_seq_before(uint32_t a, uint32_t b) {
++	return (int32_t)(a - b) < 0;
++}
++
++// Caller holds the state lock. Queues p for peer idx; returns a packet that
++// had to make room (to be freed after unlocking), or NULL.
++static struct pbuf *wireguardif_pending_put(struct wireguard_device *device, u8_t idx, struct pbuf *p, uint32_t now) {
++	struct wireguard_pending_pkt *slot = NULL, *oldest = NULL, *oldest_own = NULL;
++	struct pbuf *evicted = NULL;
++	int own = 0;
++	for (int i = 0; i < WIREGUARD_PENDING_PKTS; i++) {
++		struct wireguard_pending_pkt *e = &device->pending[i];
++		if (!e->p) {
++			if (!slot) slot = e;
++			continue;
++		}
++		if (!oldest || wg_seq_before(e->seq, oldest->seq)) oldest = e;
++		if (e->peer_index == idx) {
++			own++;
++			if (!oldest_own || wg_seq_before(e->seq, oldest_own->seq)) oldest_own = e;
++		}
++	}
++	if (own >= WIREGUARD_PENDING_PER_PEER) {
++		slot = oldest_own;
++	} else if (!slot) {
++		slot = oldest;
++	}
++	if (slot->p) {
++		evicted = slot->p;
++		WG_STAT_INC(device, pending_dropped);
++	} else {
++		device->pending_n++;
++	}
++	slot->p = p;
++	slot->millis = now;
++	slot->seq = device->pending_seq++;
++	slot->peer_index = idx;
++	return evicted;
++}
++
++// Caller holds the state lock. Takes peer idx's packets out of the queue,
++// oldest first; returns how many.
++static int wireguardif_pending_take(struct wireguard_device *device, u8_t idx, struct pbuf **out) {
++	int n = 0;
++	for (;;) {
++		struct wireguard_pending_pkt *first = NULL;
++		for (int i = 0; i < WIREGUARD_PENDING_PKTS; i++) {
++			struct wireguard_pending_pkt *e = &device->pending[i];
++			if (e->p && e->peer_index == idx && (!first || wg_seq_before(e->seq, first->seq))) first = e;
++		}
++		if (!first) break;
++		out[n++] = first->p;
++		first->p = NULL;
++		device->pending_n--;
++	}
++	return n;
++}
++
++// Sends what is queued for peer if it can send now. No lock held on entry.
++static void wireguardif_pending_flush(struct wireguard_device *device, struct wireguard_peer *peer) {
++	struct pbuf *batch[WIREGUARD_PENDING_PKTS];
++	int n = 0;
++	if (__atomic_load_n(&device->pending_n, __ATOMIC_RELAXED) == 0) {
++		return;  // hint only; the common case costs no lock
++	}
++	u8_t idx = wireguard_peer_index(device, peer);
++	wg_state_lock();
++	if (peer->valid && wg_peer_can_send(peer)) {
++		n = wireguardif_pending_take(device, idx, batch);
++	}
++	wg_state_unlock();
++	for (int i = 0; i < n; i++) {
++		if (wireguardif_output_to_peer(device->netif, batch[i], NULL, peer) == ERR_OK) {
++			WG_STAT_INC(device, pending_sent);
++		} else {
++			WG_STAT_INC(device, pending_dropped);
++		}
++		pbuf_free(batch[i]);
++	}
++	if (n > 0) {
++		ESP_LOGD(WG_TAG, "Sent %d queued packet(s) to wg_idx=%u", n, idx);
++	}
++}
++
++// Periodic: drops packets that waited too long, sends the rest whose peer is
++// up by now. No lock held on entry.
++static void wireguardif_pending_service(struct wireguard_device *device) {
++	struct pbuf *old[WIREGUARD_PENDING_PKTS];
++	int n = 0;
++	if (__atomic_load_n(&device->pending_n, __ATOMIC_RELAXED) == 0) {
++		return;
++	}
++	uint32_t now = wireguard_sys_now();
++	wg_state_lock();
++	for (int i = 0; i < WIREGUARD_PENDING_PKTS; i++) {
++		struct wireguard_pending_pkt *e = &device->pending[i];
++		if (e->p && (!device->peers[e->peer_index].valid || (now - e->millis) >= WIREGUARD_PENDING_MAX_MS)) {
++			old[n++] = e->p;
++			e->p = NULL;
++			device->pending_n--;
++		}
++	}
++	wg_state_unlock();
++	for (int i = 0; i < n; i++) {
++		WG_STAT_INC(device, pending_dropped);
++		pbuf_free(old[i]);
++	}
++	for (int x = 0; x < WIREGUARD_MAX_PEERS; x++) {
++		if (device->peers[x].valid) {
++			wireguardif_pending_flush(device, &device->peers[x]);
++		}
++	}
++}
++
++// The output path found no session for peer: keep a copy of q and ask for a
++// handshake. Returns ERR_OK if q was queued (as etharp does while it resolves
++// an address), ERR_CONN if it was dropped. Called without any lock held.
++static err_t wireguardif_no_session(struct wireguard_device *device, struct wireguard_peer *peer, struct pbuf *q, const ip_addr_t *dst) {
++	u8_t idx = wireguard_peer_index(device, peer);
++	uint32_t now = wireguard_sys_now();
++	struct pbuf *evicted = NULL;
++	bool ask = false;
++	bool queued = false;
++
++	if (idx >= WIREGUARD_MAX_PEERS) {
++		return ERR_CONN;
++	}
++	// A private copy: q stays with the caller (TCP keeps and may rewrite it)
++	struct pbuf *copy = pbuf_alloc(PBUF_RAW, q->tot_len, PBUF_RAM);
++	if (copy && pbuf_copy_partial(q, copy->payload, q->tot_len, 0) != q->tot_len) {
++		pbuf_free(copy);
++		copy = NULL;
++	}
++
++	wg_state_lock();
++	// can_send: the ERR_CONN came from the sender (e.g. no UDP PCB), not from
++	// a missing session; leave that alone
++	if (peer->valid && !wg_peer_can_send(peer)) {
++		uint32_t last = device->no_session_millis[idx];
++		bool asked_lately = last != 0 && (now - last) < WIREGUARD_NO_SESSION_ASK_MS;
++		bool initiated_lately = peer->last_initiation_tx != 0 &&
++			(now - peer->last_initiation_tx) < WIREGUARD_NO_SESSION_ASK_MS;
++		if (!asked_lately && !initiated_lately) {
++			device->no_session_millis[idx] = now ? now : 1;
++			ask = true;
++		}
++		if (copy) {
++			evicted = wireguardif_pending_put(device, idx, copy, now);
++			queued = true;
++		}
++	}
++	wg_state_unlock();
++
++	if (evicted) {
++		pbuf_free(evicted);
++	}
++	if (!queued) {
++		if (copy) {
++			pbuf_free(copy);  // peer gone meanwhile, or it can send after all
++		} else {
++			WG_STAT_INC(device, no_session_dropped);
++		}
++		return ERR_CONN;
++	}
++	WG_STAT_INC(device, pending_queued);
++	wireguard_no_session_fn fn = __atomic_load_n(&device->no_session_fn, __ATOMIC_ACQUIRE);
++	if (ask && fn) {
++		WG_STAT_INC(device, ondemand_requests);
++		fn(__atomic_load_n(&device->no_session_ctx, __ATOMIC_ACQUIRE), idx, dst);
++	}
++	return ERR_OK;
++}
++
+ // This is used as the output function for the Wireguard netif
+ // The ipaddr here is the one inside the VPN which we use to lookup the correct peer/endpoint
+ static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_addr_t *ipaddr) {
+@@ -476,8 +674,13 @@ static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_a
+ 	if (peer) {
+ 		WG_DEBUG("[WG_OUTPUT] Found peer, peer_index=%d, valid=%d",
+ 		       (int)(peer - device->peers), peer->valid);
+-	
+-		return wireguardif_output_to_peer(netif, q, ipaddr, peer);
++
++		err_t err = wireguardif_output_to_peer(netif, q, ipaddr, peer);
++		if (err == ERR_CONN && q) {
++			// ESP32_tail D6: no session yet
++			err = wireguardif_no_session(device, peer, q, &addr);
++		}
++		return err;
+ 	} else {
+ 		WG_DEBUG("[WG_OUTPUT] NO PEER FOUND for %s! Dumping all peers:", ipaddr_ntoa(&addr));
+ 		for (int i = 0; i < WIREGUARD_MAX_PEERS; i++) {
+@@ -510,7 +713,12 @@ static err_t wireguardif_output_ip6(struct netif *netif, struct pbuf *q, const i
+ 	if (!peer) {
+ 		return ERR_RTE;
+ 	}
+-	return wireguardif_output_to_peer(netif, q, NULL, peer);
++	err_t err = wireguardif_output_to_peer(netif, q, NULL, peer);
++	if (err == ERR_CONN && q) {
++		// ESP32_tail D6: no session yet
++		err = wireguardif_no_session(device, peer, q, &addr);
++	}
++	return err;
+ }
+ #endif /* LWIP_IPV6 */
+ 
+@@ -553,6 +761,9 @@ static void wireguardif_process_response_message(struct wireguard_device *device
+ 	       peer->public_key[2], peer->public_key[3],
+ 	       ip_addr_isany(addr) ? "DERP" : ipaddr_ntoa(addr), port);
+ 	wireguardif_send_keepalive(device, peer);
++	WG_STAT_INC(device, hs_initiator_done);
++	// ESP32_tail D6: what waited for this session goes now
++	wireguardif_pending_flush(device, peer);
+ 
+ 	// Set the IF-UP flag on netif
+ 	wireguardif_mark_link_up(device->netif);
+@@ -710,6 +921,9 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
+ 				if (fresh) {
+ 					// Make sure that link is reported as up
+ 					wireguardif_mark_link_up(device->netif);
++					// ESP32_tail D6: as responder we can send only from the
++					// first data packet on; send what waited for it
++					wireguardif_pending_flush(device, peer);
+ 
+ 					if (pbuf->tot_len > 0) {
+ 						if (!dest_ok) {
+@@ -965,6 +1179,7 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
+ 					       dest.public_key[2], dest.public_key[3],
+ 					       ip_addr_isany(addr) ? "DERP" : ipaddr_ntoa(addr), port);
+ 					if (resp_ok) {
++						WG_STAT_INC(device, hs_responder_done);
+ 						struct pbuf *resp = wireguardif_msg_pbuf(&resp_msg, sizeof(resp_msg));
+ 						if (resp) {
+ 							wireguardif_dest_output(device->netif, resp, &dest);
+@@ -1056,6 +1271,7 @@ static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_pee
+ 		ESP_LOGW(WG_TAG, "Could not create handshake initiation, result=%d", ERR_ARG);
+ 		return ERR_ARG;
+ 	}
++	WG_STAT_INC(device, hs_initiations);
+ 
+ 	wg_peer_dest_snapshot(peer, &dest);
+ 	WG_DEBUG("[WG_TX] Starting handshake to %s:%u",
+@@ -1155,14 +1371,24 @@ err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index) {
+ 	struct wireguard_peer *peer;
+ 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
+ 	if (result == ERR_OK) {
++		struct wireguard_device *device = (struct wireguard_device *)netif->state;
++		struct pbuf *queued[WIREGUARD_PENDING_PKTS];
++		int n;
+ 		// Both locks: a send racing the wipe must never seal a packet under a
+ 		// half-zeroed key or address it to a half-zeroed public key.
+ 		wg_hs_lock();
+ 		wg_state_lock();
+ 		crypto_zero(peer, sizeof(struct wireguard_peer));
+ 		peer->valid = false;
++		// ESP32_tail D6: the slot may be reused by another peer
++		n = wireguardif_pending_take(device, peer_index, queued);
++		device->no_session_millis[peer_index] = 0;
+ 		wg_state_unlock();
+ 		wg_hs_unlock();
++		for (int i = 0; i < n; i++) {
++			WG_STAT_INC(device, pending_dropped);
++			pbuf_free(queued[i]);
++		}
+ 		result = ERR_OK;
+ 	}
+ 	return result;
+@@ -1193,6 +1419,13 @@ void wireguardif_free(struct netif *netif) {
+ 		udp_remove(device->udp_pcb);
+ 		device->udp_pcb = NULL;
+ 	}
++	// ESP32_tail D6: packets still waiting for a session
++	for (int i = 0; i < WIREGUARD_PENDING_PKTS; i++) {
++		if (device->pending[i].p) {
++			pbuf_free(device->pending[i].p);
++			device->pending[i].p = NULL;
++		}
++	}
+ 	// The device holds the private key and every peer's session keys.
+ 	crypto_zero(device, sizeof(struct wireguard_device));
+ 	mem_free(device);
+@@ -1434,6 +1667,8 @@ static void wireguardif_tmr(void *arg) {
+ 		// Clear the IF-UP flag on netif
+ 		wireguardif_mark_link_down(device->netif);
+ 	}
++	// ESP32_tail D6
++	wireguardif_pending_service(device);
+ }
+ 
+ void wireguardif_periodic(struct netif *netif) {
+@@ -1454,6 +1689,8 @@ void wireguardif_periodic(struct netif *netif) {
+ 	if (!link_up) {
+ 		wireguardif_mark_link_down(device->netif);
+ 	}
++	// ESP32_tail D6
++	wireguardif_pending_service(device);
+ }
+ 
+ err_t wireguardif_init(struct netif *netif) {
+@@ -1665,6 +1902,32 @@ void wireguardif_detach_outputs(struct netif *netif) {
+ 	__atomic_store_n(&device->udp_output_ctx, NULL, __ATOMIC_RELEASE);
+ }
+ 
++// ESP32_tail D6
++void wireguardif_set_no_session_cb(struct netif *netif, wireguard_no_session_fn fn, void *ctx) {
++	LWIP_ASSERT("netif != NULL", (netif != NULL));
++	LWIP_ASSERT("state != NULL", (netif->state != NULL));
++	struct wireguard_device *device = (struct wireguard_device *)netif->state;
++	if (device->valid) {
++		__atomic_store_n(&device->no_session_ctx, ctx, __ATOMIC_RELEASE);
++		__atomic_store_n(&device->no_session_fn, fn, __ATOMIC_RELEASE);
++	}
++}
++
++// ESP32_tail D6/D22: counters for diagnostics; each one is read atomically,
++// the set is not a snapshot.
++void wireguardif_get_stats(struct netif *netif, struct wireguard_stats *out) {
++	memset(out, 0, sizeof(*out));
++	if (!netif || !netif->state) {
++		return;
++	}
++	const struct wireguard_stats *s = &((struct wireguard_device *)netif->state)->stats;
++	const uint32_t *src = (const uint32_t *)s;
++	uint32_t *dst = (uint32_t *)out;
++	for (size_t i = 0; i < sizeof(*s) / sizeof(uint32_t); i++) {
++		dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
++	}
++}
++
+ void wireguardif_force_derp_output(struct netif *netif, bool force) {
+ 	LWIP_ASSERT("netif != NULL", (netif != NULL));
+ 	LWIP_ASSERT("state != NULL", (netif->state != NULL));
+diff --git a/components/microlink/components/wireguard_lwip/src/wireguardif.h b/components/microlink/components/wireguard_lwip/src/wireguardif.h
+index cc469dc..6b6b89e 100644
+--- a/components/microlink/components/wireguard_lwip/src/wireguardif.h
++++ b/components/microlink/components/wireguard_lwip/src/wireguardif.h
+@@ -192,4 +192,12 @@ void wireguardif_set_udp_output_pbuf(struct netif *netif, wireguard_udp_output_p
+ // When enabled, peer_output always uses DERP even if peer has a direct endpoint.
+ void wireguardif_force_derp_output(struct netif *netif, bool force);
+ 
++// ESP32_tail D6: called when a packet finds no session (see
++// wireguard_no_session_fn in wireguard.h). The packet itself waits in a short
++// queue and goes out once the peer has a session.
++void wireguardif_set_no_session_cb(struct netif *netif, wireguard_no_session_fn fn, void *ctx);
++
++// ESP32_tail D6/D22: copy out the device counters (zeros if no device).
++void wireguardif_get_stats(struct netif *netif, struct wireguard_stats *out);
++
+ #endif /* _WIREGUARDIF_H_ */
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index 6639ef3..0ba6265 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -727,6 +727,18 @@ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
+  * Non-blocking and safe from any task. Application-facing code must use
+  * this rather than touching peers[] or WireGuard state itself. */
+ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip);
++/* ESP32_tail D6/D22: WireGuard counters (see struct wireguard_stats). */
++typedef struct {
++    uint32_t ondemand_requests;   /* D6: handshakes asked for by the output path */
++    uint32_t pending_queued;      /* D6: packets queued while waiting for a session */
++    uint32_t pending_sent;        /* D6: queued packets sent once the session was up */
++    uint32_t pending_dropped;     /* D6: queued packets dropped */
++    uint32_t no_session_dropped;  /* D6: packets dropped at once (no memory) */
++    uint32_t hs_initiations;      /* handshake initiations sent */
++    uint32_t hs_initiator_done;   /* sessions started as initiator */
++    uint32_t hs_responder_done;   /* sessions started as responder */
++} ml_wg_stats_t;
++esp_err_t ml_wg_mgr_get_stats(microlink_t *ml, ml_wg_stats_t *out);
+ void ml_wg_mgr_update_transport(microlink_t *ml);
+ 
+ /* ml_stun.c */
+diff --git a/components/microlink/src/ml_wg_mgr.c b/components/microlink/src/ml_wg_mgr.c
+index 1d7cea6..dd02fff 100644
+--- a/components/microlink/src/ml_wg_mgr.c
++++ b/components/microlink/src/ml_wg_mgr.c
+@@ -576,6 +576,24 @@ static void wg_filter_tx_cb(void *ctx, const uint8_t *pkt, size_t len) {
+     ml_filter_note_outbound(pkt, len, (uint32_t)ml_get_time_ms());
+ }
+ 
++/* ESP32_tail D6: wireguardif found no session for a packet on its output
++ * path (tcpip_thread). Ask wg_mgr for a handshake, the same request
++ * microlink_tcp_connect() posts; wireguardif rate-limits this per peer and
++ * keeps the packet until the session is up. Non-blocking. Only a destination
++ * that is a peer's tailnet IPv4 address can be looked up here; for anything
++ * else the packet still waits in the queue, and goes out if a session comes
++ * up by other means. */
++static void wg_no_session_cb(void *ctx, uint8_t peer_index, const ip_addr_t *dst) {
++    microlink_t *ml = (microlink_t *)ctx;
++    (void)peer_index;
++    if (!ml || !dst || !IP_IS_V4(dst)) return;
++    uint32_t vpn_ip = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(dst)));
++    esp_err_t err = ml_wg_mgr_post_request(ml, ML_PEER_REQ_HANDSHAKE, vpn_ip);
++    if (err != ESP_OK) {
++        ESP_LOGD(TAG, "On-demand handshake request not queued: %s", esp_err_to_name(err));
++    }
++}
++
+ static esp_err_t wg_init_interface(microlink_t *ml) {
+     /* Convert our WG private key to base64 */
+     char privkey_b64[64];
+@@ -705,6 +723,8 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
+ #endif
+     wireguardif_set_udp_output(netif, wg_udp_output_cb, ml);
+     wireguardif_set_udp_output_pbuf(netif, wg_udp_output_pbuf_cb, ml);
++    /* ESP32_tail D6 */
++    wireguardif_set_no_session_cb(netif, wg_no_session_cb, ml);
+ 
+     /* On cellular AT socket bridge, force all WG output through DERP relay.
+      * AT sockets are TCP-only, so direct UDP is impossible.
+@@ -2342,6 +2362,26 @@ static void wg_publish_session_state(microlink_t *ml) {
+     }
+ }
+ 
++/* ESP32_tail D6/D22: WireGuard counters for diagnostics. Reads the device
++ * behind ml->wg_netif without owning it: call while MicroLink is running. */
++esp_err_t ml_wg_mgr_get_stats(microlink_t *ml, ml_wg_stats_t *out) {
++    if (!ml || !out) return ESP_ERR_INVALID_ARG;
++    memset(out, 0, sizeof(*out));
++    struct netif *netif = (struct netif *)ml->wg_netif;
++    if (!netif) return ESP_ERR_INVALID_STATE;
++    struct wireguard_stats s;
++    wireguardif_get_stats(netif, &s);
++    out->ondemand_requests = s.ondemand_requests;
++    out->pending_queued = s.pending_queued;
++    out->pending_sent = s.pending_sent;
++    out->pending_dropped = s.pending_dropped;
++    out->no_session_dropped = s.no_session_dropped;
++    out->hs_initiations = s.hs_initiations;
++    out->hs_initiator_done = s.hs_initiator_done;
++    out->hs_responder_done = s.hs_responder_done;
++    return ESP_OK;
++}
++
+ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip) {
+     if (!ml || vpn_ip == 0) return false;
+     for (int i = 0; i < ML_MAX_PEERS; i++) {
+diff --git a/test/host/CMakeLists.txt b/test/host/CMakeLists.txt
+index dc34ab1..3142b28 100644
+--- a/test/host/CMakeLists.txt
++++ b/test/host/CMakeLists.txt
+@@ -51,6 +51,22 @@ set_source_files_properties(${WG_SRC}/wireguard.c
+   PROPERTIES COMPILE_OPTIONS -Wno-sign-compare)
+ add_test(NAME wg_roaming COMMAND test_wg_roaming)
+ 
++# ESP32_tail D6/D7/D22: what wireguardif does without a session (queue and
++# handshake request, link state, passive keep-alive). Same harness.
++add_executable(test_wg_ondemand test_wg_ondemand.c
++  ${WG_SRC}/wireguardif.c
++  ${WG_SRC}/wireguard.c
++  ${WG_SRC}/wireguard-filter.c
++  ${WG_SRC}/crypto.c
++  ${WG_SRC}/crypto/refc/x25519.c
++  ${WG_SRC}/crypto/refc/chacha20.c
++  ${WG_SRC}/crypto/refc/chacha20poly1305.c
++  ${WG_SRC}/crypto/refc/poly1305-donna.c
++  ${WG_SRC}/crypto/refc/blake2s.c)
++target_include_directories(test_wg_ondemand PRIVATE
++  ${CMAKE_CURRENT_LIST_DIR}/include ${WG_SRC} ${LWIP_INCLUDE_DIR})
++add_test(NAME wg_ondemand COMMAND test_wg_ondemand)
++
+ # Noise control-channel AEAD (wireguard-lwip ChaCha20-Poly1305 + Tailscale nonce)
+ add_executable(test_noise_aead test_noise_aead.c
+   ${WG_SRC}/crypto/refc/chacha20.c
+diff --git a/test/host/test_wg_ondemand.c b/test/host/test_wg_ondemand.c
+new file mode 100644
+index 0000000..9083a52
+--- /dev/null
++++ b/test/host/test_wg_ondemand.c
+@@ -0,0 +1,452 @@
++/*
++ * ESP32_tail (docs/PLAN.md): wireguardif behaviour around a missing session.
++ * No hardware needed.
++ *
++ * D6: a packet for a peer without a session is queued (not dropped), the
++ *     owner is asked for a handshake (at most once a second per peer, not
++ *     within a second of an initiation), and the queue goes out in order once the
++ *     session is up, as initiator or as responder. The queue is bounded per
++ *     peer and in all, expires, and is freed with the peer.
++ *
++ * Same harness as test_wg_roaming.c: two (or more) real wireguardif
++ * instances; whatever one hands to its UDP output callback lands in a log
++ * here, and the test delivers it to the other side's wireguardif_network_rx().
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <stddef.h>
++#include <string.h>
++
++#include "lwip/pbuf.h"
++#include "lwip/mem.h"
++#include "lwip/netif.h"
++#include "lwip/timeouts.h"
++#include "lwip/udp.h"
++
++#include "wireguardif.h"
++#include "wireguard.h"
++#include "crypto.h"
++
++void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port);
++
++static int failures = 0;
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
++#define REQUIRE(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s (cannot continue)\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
++
++/* ---- platform stand-ins (wireguard-platform.h) ---- */
++
++static uint32_t clock_ms = 100000;
++static uint32_t rng_state = 0x13579bdfu;
++
++uint32_t wireguard_sys_now(void) { return clock_ms; }
++bool wireguard_is_under_load(void) { return false; }
++void wireguard_random_bytes(void *bytes, size_t size) {
++	uint8_t *p = bytes;
++	while (size--) {
++		rng_state ^= rng_state << 13;
++		rng_state ^= rng_state >> 17;
++		rng_state ^= rng_state << 5;
++		*p++ = (uint8_t)rng_state;
++	}
++}
++void wireguard_tai64n_now(uint8_t *output) {
++	static uint32_t stamp = 1;
++	U64TO8_BIG(output, 0x400000000000000aULL + 1800000000ULL);
++	U32TO8_BIG(output + 8, stamp);
++	stamp++;
++}
++
++/* ---- lwIP stand-ins ---- */
++
++static int live_pbufs = 0;
++static int live_blocks = 0;
++
++struct pbuf *pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type) {
++	(void)layer; (void)type;
++	struct pbuf *p = calloc(1, sizeof(*p));
++	REQUIRE(p != NULL);
++	p->payload = calloc(1, length ? length : 1);
++	REQUIRE(p->payload != NULL);
++	p->len = p->tot_len = length;
++	p->ref = 1;
++	live_pbufs++;
++	return p;
++}
++u8_t pbuf_free(struct pbuf *p) {
++	free(p->payload);
++	free(p);
++	live_pbufs--;
++	return 1;
++}
++err_t pbuf_take(struct pbuf *buf, const void *dataptr, u16_t len) {
++	if (len > buf->tot_len) return ERR_ARG;
++	memcpy(buf->payload, dataptr, len);
++	return ERR_OK;
++}
++u16_t pbuf_copy_partial(const struct pbuf *p, void *dataptr, u16_t len, u16_t offset) {
++	if (offset >= p->tot_len) return 0;
++	if (len > p->tot_len - offset) len = (u16_t)(p->tot_len - offset);
++	memcpy(dataptr, (const uint8_t *)p->payload + offset, len);
++	return len;
++}
++void *mem_malloc(mem_size_t size) { live_blocks++; return malloc(size); }
++void *mem_calloc(mem_size_t count, mem_size_t size) { live_blocks++; return calloc(count, size); }
++void mem_free(void *mem) { live_blocks--; free(mem); }
++
++void netif_set_link_up(struct netif *netif) { netif->flags |= NETIF_FLAG_LINK_UP; }
++void netif_set_link_down(struct netif *netif) { netif->flags &= (u8_t)~NETIF_FLAG_LINK_UP; }
++
++#ifdef sys_timeout
++#undef sys_timeout
++void sys_timeout_debug(u32_t msecs, sys_timeout_handler handler, void *arg, const char *name) { (void)msecs; (void)handler; (void)arg; (void)name; abort(); }
++#else
++void sys_timeout(u32_t msecs, sys_timeout_handler handler, void *arg) { (void)msecs; (void)handler; (void)arg; abort(); }
++#endif
++void sys_untimeout(sys_timeout_handler handler, void *arg) { (void)handler; (void)arg; }
++struct udp_pcb *udp_new(void) { abort(); }
++err_t udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port) { (void)pcb; (void)ipaddr; (void)port; abort(); }
++void udp_bind_netif(struct udp_pcb *pcb, const struct netif *netif) { (void)pcb; (void)netif; abort(); }
++void udp_recv(struct udp_pcb *pcb, udp_recv_fn recv, void *recv_arg) { (void)pcb; (void)recv; (void)recv_arg; abort(); }
++void udp_remove(struct udp_pcb *pcb) { (void)pcb; abort(); }
++err_t udp_sendto(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip, u16_t dst_port) { (void)pcb; (void)p; (void)dst_ip; (void)dst_port; abort(); }
++
++const ip_addr_t ip_addr_any = IPADDR4_INIT(IPADDR_ANY);
++#ifndef lwip_htonl
++u32_t lwip_htonl(u32_t n) { return PP_HTONL(n); }
++u16_t lwip_htons(u16_t n) { return PP_HTONS(n); }
++#endif
++
++char *ipaddr_ntoa_r(const ip_addr_t *addr, char *buf, int buflen) {
++	if (IP_IS_V4(addr)) {
++		const uint8_t *b = (const uint8_t *)&ip_2_ip4(addr)->addr;
++		snprintf(buf, (size_t)buflen, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
++	} else {
++		snprintf(buf, (size_t)buflen, "(ipv6)");
++	}
++	return buf;
++}
++char *ipaddr_ntoa(const ip_addr_t *addr) {
++	static char buf[IPADDR_STRLEN_MAX];
++	return ipaddr_ntoa_r(addr, buf, sizeof(buf));
++}
++
++/* ---- the sides and the wire ---- */
++
++#define WIRE_MAX 64
++struct dgram {
++	uint8_t b[256];
++	size_t len;
++	ip_addr_t ip;
++	u16_t port;
++};
++
++struct side {
++	struct netif netif;
++	struct wireguard_device *dev;
++	char private_key_b64[48];
++	int host;                       /* tunnel address 100.64.0.<host> */
++	struct dgram wire[WIRE_MAX];    /* everything this side sent */
++	unsigned sent;
++	unsigned delivered;             /* IP packets out of the tunnel */
++	uint16_t delivered_id[WIRE_MAX];
++	unsigned asked;                 /* no_session_fn calls */
++	u8_t asked_idx;
++	ip_addr_t asked_dst;
++};
++
++static struct side device_side, server_side, dead_side;
++
++static err_t capture_udp(uint32_t dest_ip, uint16_t dest_port, const uint8_t *data, size_t len, void *ctx) {
++	struct side *s = ctx;
++	REQUIRE(s->sent < WIRE_MAX && len <= sizeof(s->wire[0].b));
++	struct dgram *d = &s->wire[s->sent++];
++	memcpy(d->b, data, len);
++	d->len = len;
++	ip_addr_set_ip4_u32(&d->ip, dest_ip);
++	d->port = dest_port;
++	return ERR_OK;
++}
++
++static err_t tunnel_input(struct pbuf *p, struct netif *inp) {
++	struct side *s = (struct side *)((char *)inp - offsetof(struct side, netif));
++	const uint8_t *b = p->payload;
++	REQUIRE(s->delivered < WIRE_MAX && p->tot_len >= 20);
++	s->delivered_id[s->delivered++] = (uint16_t)((b[4] << 8) | b[5]);
++	pbuf_free(p);
++	return ERR_OK;
++}
++
++static void on_no_session(void *ctx, uint8_t peer_index, const ip_addr_t *dst) {
++	struct side *s = ctx;
++	s->asked++;
++	s->asked_idx = peer_index;
++	s->asked_dst = *dst;
++}
++
++static void base64(const uint8_t *in, size_t len, char *out) {
++	static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++	size_t i;
++	for (i = 0; i + 2 < len; i += 3) {
++		uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
++		*out++ = tbl[v >> 18]; *out++ = tbl[(v >> 12) & 63]; *out++ = tbl[(v >> 6) & 63]; *out++ = tbl[v & 63];
++	}
++	if (len - i == 2) {
++		uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8);
++		*out++ = tbl[v >> 18]; *out++ = tbl[(v >> 12) & 63]; *out++ = tbl[(v >> 6) & 63]; *out++ = '=';
++	} else if (len - i == 1) {
++		uint32_t v = (uint32_t)in[i] << 16;
++		*out++ = tbl[v >> 18]; *out++ = tbl[(v >> 12) & 63]; *out++ = '='; *out++ = '=';
++	}
++	*out = '\0';
++}
++
++static void side_up(struct side *s, int host) {
++	uint8_t private_key[WIREGUARD_PRIVATE_KEY_LEN];
++	struct wireguardif_init_data init = {0};
++
++	memset(s, 0, sizeof(*s));
++	s->host = host;
++	wireguard_random_bytes(private_key, sizeof(private_key));
++	base64(private_key, sizeof(private_key), s->private_key_b64);
++	init.private_key = s->private_key_b64;
++	init.listen_port = 41641;
++	s->netif.state = &init;
++	REQUIRE(wireguardif_init(&s->netif) == ERR_OK);
++	s->dev = s->netif.state;
++	s->netif.input = tunnel_input;
++	wireguardif_set_udp_output(&s->netif, capture_udp, s);
++	wireguardif_set_no_session_cb(&s->netif, on_no_session, s);
++	netif_set_link_up(&s->netif);   /* as MicroLink does when it brings the netif up */
++}
++
++static void side_down(struct side *s) {
++	wireguardif_shutdown(&s->netif);
++	wireguardif_free(&s->netif);
++}
++
++static u8_t add_peer(struct side *s, const struct side *other, const ip_addr_t *endpoint, u16_t port) {
++	char public_key_b64[48];
++	struct wireguardif_peer peer;
++	u8_t index = WIREGUARDIF_INVALID_INDEX;
++
++	base64(other->dev->public_key, WIREGUARD_PUBLIC_KEY_LEN, public_key_b64);
++	wireguardif_peer_init(&peer);
++	peer.public_key = public_key_b64;
++	IP_ADDR4(&peer.allowed_ip, 100, 64, 0, other->host);
++	IP_ADDR4(&peer.allowed_mask, 255, 255, 255, 255);
++	if (endpoint) {
++		peer.endpoint_ip = *endpoint;
++		peer.endport_port = port;
++	}
++	peer.keep_alive = 25;
++	REQUIRE(wireguardif_add_peer(&s->netif, &peer, &index) == ERR_OK);
++	REQUIRE(index != WIREGUARDIF_INVALID_INDEX);
++	return index;
++}
++
++/* Hand datagram i of 'from' to 'to', as if it came from addr:port */
++static void deliver_one(struct side *from, unsigned i, struct side *to, const ip_addr_t *addr, u16_t port) {
++	REQUIRE(i < from->sent);
++	struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)from->wire[i].len, PBUF_RAM);
++	memcpy(p->payload, from->wire[i].b, from->wire[i].len);
++	wireguardif_network_rx(to->dev, NULL, p, addr, port); /* frees p */
++}
++
++/* An IP packet from s to 100.64.0.<dst_host> through s's tunnel; the IP id
++ * field carries 'id' so the receiver can tell packets apart. */
++static err_t send_ip(struct side *s, int dst_host, uint16_t id) {
++	uint8_t inner[28] = {0x45, 0, 0, 28, (uint8_t)(id >> 8), (uint8_t)id, 0, 0, 64, 17, 0, 0,
++	                     100, 64, 0, (uint8_t)s->host,
++	                     100, 64, 0, (uint8_t)dst_host};
++	ip4_addr_t dst;
++	struct pbuf *q = pbuf_alloc(PBUF_RAW, sizeof(inner), PBUF_RAM);
++	memcpy(q->payload, inner, sizeof(inner));
++	IP4_ADDR(&dst, 100, 64, 0, dst_host);
++	err_t err = s->netif.output(&s->netif, q, &dst);
++	pbuf_free(q);   /* the caller keeps q, as lwIP does */
++	return err;
++}
++
++static struct wireguard_stats stats_of(struct side *s) {
++	struct wireguard_stats st;
++	wireguardif_get_stats(&s->netif, &st);
++	return st;
++}
++
++static ip_addr_t DEVICE_ADDR, SERVER_ADDR;
++#define PORT 41641
++
++/* D6, initiator side: queue, one request, handshake, the queue goes out in order */
++static void test_queue_then_handshake(void) {
++	side_up(&device_side, 1);
++	side_up(&server_side, 2);
++	u8_t srv = add_peer(&device_side, &server_side, &SERVER_ADDR, PORT);
++	(void)add_peer(&server_side, &device_side, NULL, 0);
++	int pbufs0 = live_pbufs;
++
++	/* No session: the packet is kept and a handshake is asked for */
++	CHECK(send_ip(&device_side, 2, 1) == ERR_OK);
++	CHECK(device_side.asked == 1);
++	CHECK(device_side.asked_idx == srv);
++	CHECK(IP_IS_V4(&device_side.asked_dst) && ip4_addr_get_u32(ip_2_ip4(&device_side.asked_dst)) == PP_HTONL(0x64400002UL));
++	CHECK(device_side.sent == 0);
++	CHECK(live_pbufs == pbufs0 + 1);
++
++	/* Within the second: queued, not asked again */
++	clock_ms += 200;
++	CHECK(send_ip(&device_side, 2, 2) == ERR_OK);
++	CHECK(device_side.asked == 1);
++
++	/* The owner (wg_mgr in MicroLink) starts the handshake */
++	REQUIRE(wireguardif_connect(&device_side.netif, srv) == ERR_OK);
++	REQUIRE(device_side.sent == 1 && device_side.wire[0].b[0] == MESSAGE_HANDSHAKE_INITIATION);
++
++	/* A second after the request, but the initiation went out 0.8 s ago */
++	clock_ms += 800;
++	CHECK(send_ip(&device_side, 2, 3) == ERR_OK);
++	CHECK(device_side.asked == 1);
++
++	struct wireguard_stats st = stats_of(&device_side);
++	CHECK(st.ondemand_requests == 1 && st.pending_queued == 3 && st.pending_sent == 0 && st.pending_dropped == 0);
++	CHECK(st.hs_initiations == 1);
++
++	/* Handshake: initiation -> server, response -> device */
++	deliver_one(&device_side, 0, &server_side, &DEVICE_ADDR, PORT);
++	REQUIRE(server_side.sent == 1 && server_side.wire[0].b[0] == MESSAGE_HANDSHAKE_RESPONSE);
++	deliver_one(&server_side, 0, &device_side, &SERVER_ADDR, PORT);
++
++	/* Keep-alive, then the three queued packets */
++	CHECK(device_side.sent == 5);
++	st = stats_of(&device_side);
++	CHECK(st.pending_sent == 3 && st.hs_initiator_done == 1);
++	CHECK(live_pbufs == pbufs0);
++	for (unsigned i = 1; i < device_side.sent; i++) {
++		deliver_one(&device_side, i, &server_side, &DEVICE_ADDR, PORT);
++	}
++	CHECK(server_side.delivered == 3);
++	CHECK(server_side.delivered_id[0] == 1 && server_side.delivered_id[1] == 2 && server_side.delivered_id[2] == 3);
++	CHECK(stats_of(&server_side).hs_responder_done == 1);
++
++	/* With the session up, packets go straight out */
++	CHECK(send_ip(&device_side, 2, 4) == ERR_OK);
++	CHECK(device_side.sent == 6 && device_side.asked == 1);
++	CHECK(stats_of(&device_side).pending_queued == 3);
++
++	side_down(&device_side);
++	side_down(&server_side);
++}
++
++/* D6, responder side: the queue goes out with the first data packet */
++static void test_responder_flush(void) {
++	side_up(&device_side, 1);
++	side_up(&server_side, 2);
++	u8_t srv = add_peer(&device_side, &server_side, &SERVER_ADDR, PORT);
++	(void)add_peer(&server_side, &device_side, NULL, 0);
++
++	/* The server has something for the device, but no session */
++	CHECK(send_ip(&server_side, 1, 7) == ERR_OK);
++	CHECK(server_side.asked == 1 && server_side.sent == 0);
++
++	/* The device initiates; the server answers but may not send data yet */
++	REQUIRE(wireguardif_connect(&device_side.netif, srv) == ERR_OK);
++	deliver_one(&device_side, 0, &server_side, &DEVICE_ADDR, PORT);
++	REQUIRE(server_side.sent == 1 && server_side.wire[0].b[0] == MESSAGE_HANDSHAKE_RESPONSE);
++	CHECK(stats_of(&server_side).pending_sent == 0);
++
++	/* The device's keep-alive confirms the session: now the server sends */
++	deliver_one(&server_side, 0, &device_side, &SERVER_ADDR, PORT);
++	REQUIRE(device_side.sent == 2 && device_side.wire[1].b[0] == MESSAGE_TRANSPORT_DATA);
++	deliver_one(&device_side, 1, &server_side, &DEVICE_ADDR, PORT);
++	CHECK(server_side.sent == 2);
++	CHECK(stats_of(&server_side).pending_sent == 1);
++	deliver_one(&server_side, 1, &device_side, &SERVER_ADDR, PORT);
++	CHECK(device_side.delivered == 1 && device_side.delivered_id[0] == 7);
++
++	side_down(&device_side);
++	side_down(&server_side);
++}
++
++/* D6: bounds, expiry, rate limit, removal */
++static void test_limits(void) {
++	struct side *extra = calloc(2, sizeof(struct side));
++	REQUIRE(extra != NULL);
++	side_up(&device_side, 1);
++	side_up(&dead_side, 3);     /* never answers */
++	side_up(&extra[0], 4);
++	side_up(&extra[1], 5);
++	u8_t p3 = add_peer(&device_side, &dead_side, NULL, 0);
++	u8_t p4 = add_peer(&device_side, &extra[0], NULL, 0);
++	(void)add_peer(&device_side, &extra[1], NULL, 0);
++	int pbufs0 = live_pbufs;
++	struct wireguard_stats st;
++
++	/* Six packets to one peer: four kept, the two oldest dropped, one request */
++	for (uint16_t id = 1; id <= 6; id++) {
++		CHECK(send_ip(&device_side, 3, id) == ERR_OK);
++	}
++	st = stats_of(&device_side);
++	CHECK(st.pending_queued == 6 && st.pending_dropped == 2 && st.ondemand_requests == 1);
++	CHECK(live_pbufs == pbufs0 + WIREGUARD_PENDING_PER_PEER);
++
++	/* A second later, nothing in flight: asked again */
++	clock_ms += WIREGUARD_NO_SESSION_ASK_MS;
++	CHECK(send_ip(&device_side, 3, 7) == ERR_OK);
++	CHECK(device_side.asked == 2);
++	CHECK(stats_of(&device_side).pending_dropped == 3);
++
++	/* Not within a second of an initiation, whoever sent it */
++	clock_ms += 500;
++	(void)wireguardif_connect_derp(&device_side.netif, p3);   /* an initiation (no DERP here: not delivered) */
++	clock_ms += 600;                                          /* request 1.1 s ago, initiation 0.6 s ago */
++	CHECK(send_ip(&device_side, 3, 8) == ERR_OK);
++	CHECK(device_side.asked == 2);
++	clock_ms += 500;                                          /* initiation 1.1 s ago */
++	CHECK(send_ip(&device_side, 3, 9) == ERR_OK);
++	CHECK(device_side.asked == 3);
++	CHECK(stats_of(&device_side).pending_dropped == 5);
++
++	/* Too old: dropped by the periodic sweep */
++	clock_ms += WIREGUARD_PENDING_MAX_MS;
++	wireguardif_periodic(&device_side.netif);
++	st = stats_of(&device_side);
++	CHECK(st.pending_dropped == 5 + WIREGUARD_PENDING_PER_PEER);
++	CHECK(live_pbufs == pbufs0);
++
++	/* The device-wide limit: 4 + 4 + 1 packets, the oldest of all goes */
++	for (uint16_t id = 1; id <= 4; id++) CHECK(send_ip(&device_side, 3, id) == ERR_OK);
++	for (uint16_t id = 1; id <= 4; id++) CHECK(send_ip(&device_side, 4, id) == ERR_OK);
++	CHECK(send_ip(&device_side, 5, 1) == ERR_OK);
++	CHECK(live_pbufs == pbufs0 + WIREGUARD_PENDING_PKTS);
++	CHECK(stats_of(&device_side).pending_dropped == 5 + WIREGUARD_PENDING_PER_PEER + 1);
++
++	/* A removed peer's packets are freed with it */
++	CHECK(wireguardif_remove_peer(&device_side.netif, p4) == ERR_OK);
++	CHECK(live_pbufs == pbufs0 + WIREGUARD_PENDING_PKTS - WIREGUARD_PENDING_PER_PEER);
++
++	/* And the rest with the device */
++	side_down(&device_side);
++	side_down(&dead_side);
++	side_down(&extra[0]);
++	side_down(&extra[1]);
++	CHECK(live_pbufs == pbufs0);
++	free(extra);
++}
++
++int main(void) {
++	IP_ADDR4(&DEVICE_ADDR, 192, 168, 1, 10);
++	IP_ADDR4(&SERVER_ADDR, 203, 0, 113, 5);
++	wireguardif_disable_socket_bind();
++
++	test_queue_then_handshake();
++	test_responder_flush();
++	test_limits();
++
++	CHECK(live_pbufs == 0);
++	CHECK(live_blocks == 0);
++	if (failures) {
++		fprintf(stderr, "%d check(s) failed\n", failures);
++		return 1;
++	}
++	printf("wireguard on-demand tests passed\n");
++	return 0;
++}

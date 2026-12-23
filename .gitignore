@@ -1,0 +1,13 @@
+# 金鑰與 Wi-Fi 密碼，永遠不進版控
+secrets/*
+!secrets/README.md
+!secrets/tailnet.env.example
+# 板子原始韌體備份（可能含舊金鑰）
+backup/
+# ESP-IDF 產物
+build*/
+managed_components/
+sdkconfig
+sdkconfig.old
+*.log
+.cache/

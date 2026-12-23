@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: D <d@localhost>
+Date: Mon, 21 Dec 2026 06:31:20 +0800
+Subject: [PATCH 6/6] STUN: first probe to a configurable host, then the
+ DERPMap's home-region node
+
+ESP32_tail work package D, item 6 of the phase-1 brief; work package A's
+problem 4 (docs/reports/A-m1-wifi.md). Related to D11 (DERP region 20).
+
+What:
+- The host of the first STUN probe, hard-coded as derp9.tailscale.com
+  (Dallas), is now CONFIG_ML_STUN_BOOTSTRAP_HOST (default unchanged).
+- Once the DERPMap is known, the primary STUN server is re-chosen once from
+  the DERPMap's node for the home region (ML_DERP_REGION unless the control
+  plane says otherwise), on the next periodic probe. The DERPMap carries the
+  node's IPv4 address, so no DNS lookup is needed. Upstream only did this if
+  the primary had never been resolved, which never happens after the first
+  probe.
+
+Why: the first probe runs before the DERPMap arrives, and upstream kept
+using the Dallas host for every later probe as well (ml_stun.c:152). From
+Taiwan that is a ~200 ms round trip instead of ~30 ms to Hong Kong.
+---
+ components/microlink/Kconfig                      | 11 +++++++++++
+ components/microlink/include/microlink_internal.h |  5 ++++-
+ components/microlink/src/ml_coord.c               |  6 ++++++
+ components/microlink/src/ml_stun.c                |  8 ++++++--
+ 4 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/components/microlink/Kconfig b/components/microlink/Kconfig
+index 18d65fe..783eaf9 100644
+--- a/components/microlink/Kconfig
++++ b/components/microlink/Kconfig
+@@ -89,6 +89,17 @@ menu "MicroLink V2 Configuration"
+             or the ADC after microlink_init() while this is on (call
+             bootloader_random_disable() first).
+ 
++    config ML_STUN_BOOTSTRAP_HOST
++        string "STUN server for the first probe"
++        default "derp9.tailscale.com"
++        help
++            ESP32_tail (work package A, problem 4). The first STUN probe runs
++            before the DERPMap has arrived, so it cannot use the DERPMap's
++            node for ML_DERP_REGION and goes to this host instead (upstream:
++            always derp9.tailscale.com, Dallas). Set it to a node of your
++            ML_DERP_REGION. Once the DERPMap is known, later probes switch to
++            that region's first node from the DERPMap (no DNS needed).
++
+     config ML_PRIORITY_PEER_IP
+         string "Priority peer VPN IP"
+         default ""
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index 28e3018..69a8b73 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -140,7 +140,9 @@ extern "C" {
+ #define ML_DISCO_SESSION_ACTIVE_MS      45000
+ 
+ /* STUN servers (Tailscale primary, Google fallback) */
+-#define ML_STUN_PRIMARY_HOST    "derp9.tailscale.com"
++/* ESP32_tail: Kconfig (was "derp9.tailscale.com"); used until the DERPMap
++ * gives the ML_DERP_REGION node, see ml_stun_resolve_servers() */
++#define ML_STUN_PRIMARY_HOST    CONFIG_ML_STUN_BOOTSTRAP_HOST
+ #define ML_STUN_PRIMARY_PORT    3478
+ #define ML_STUN_FALLBACK_HOST   "stun.l.google.com"
+ #define ML_STUN_FALLBACK_PORT   19302
+@@ -580,6 +582,7 @@ struct microlink_s {
+ 
+     /* STUN server cache (pre-resolved IPs, host byte order) */
+     uint32_t stun_primary_ip;       /* derp9.tailscale.com resolved IPv4 */
++    bool stun_derpmap_checked;      /* ESP32_tail: primary re-chosen from the DERPMap once */
+     uint32_t stun_fallback_ip;      /* stun.l.google.com resolved IPv4 */
+     uint8_t stun_retry_count;       /* Retries on current server */
+     bool stun_using_fallback;       /* true if probing fallback server */
+diff --git a/components/microlink/src/ml_coord.c b/components/microlink/src/ml_coord.c
+index 8ac0635..e64d891 100644
+--- a/components/microlink/src/ml_coord.c
++++ b/components/microlink/src/ml_coord.c
+@@ -3383,6 +3383,12 @@ void ml_coord_task(void *arg) {
+                     ml->stun_retry_count = 1;
+                     ml->stun_using_fallback = false;
+                     ml->stun_last_probe_ms = now;
++                    /* ESP32_tail: once the DERPMap is known, move the primary
++                     * from the bootstrap host to the home region's node
++                     * (its IPv4 is in the DERPMap: no DNS) */
++                    if (!ml->stun_derpmap_checked && ml->derp_region_count > 0) {
++                        ml_stun_resolve_servers(ml);
++                    }
+                     /* IPv4 probe */
+                     if (ml->stun_primary_ip) {
+                         ml_stun_send_probe_to(ml, ml->stun_primary_ip, ML_STUN_PRIMARY_PORT);
+diff --git a/components/microlink/src/ml_stun.c b/components/microlink/src/ml_stun.c
+index e751da7..a339727 100644
+--- a/components/microlink/src/ml_stun.c
++++ b/components/microlink/src/ml_stun.c
+@@ -163,8 +163,11 @@ esp_err_t ml_stun_resolve_servers(microlink_t *ml) {
+                 if (ml->derp_regions[i].nodes[0].stun_port > 0) {
+                     primary_port = ml->derp_regions[i].nodes[0].stun_port;
+                 }
+-                /* If node has direct IPv4, use it to skip DNS */
+-                if (ml->stun_primary_ip == 0 && ml->derp_regions[i].nodes[0].ipv4[0]) {
++                /* If node has direct IPv4, use it to skip DNS. ESP32_tail:
++                 * this also replaces, once, a primary that was resolved from
++                 * the bootstrap host before the DERPMap arrived. */
++                if ((ml->stun_primary_ip == 0 || !ml->stun_derpmap_checked) &&
++                    ml->derp_regions[i].nodes[0].ipv4[0]) {
+                     unsigned a, b, c, d;
+                     if (sscanf(ml->derp_regions[i].nodes[0].ipv4, "%u.%u.%u.%u",
+                                &a, &b, &c, &d) == 4) {
+@@ -178,6 +181,7 @@ esp_err_t ml_stun_resolve_servers(microlink_t *ml) {
+                 break;
+             }
+         }
++        ml->stun_derpmap_checked = true;
+     }
+ 
+     /* Resolve primary: Tailscale DERP STUN server (if not already resolved from DERPMap IPv4) */

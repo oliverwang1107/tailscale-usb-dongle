@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# 測試用的假 nmcli：只支援 setup.sh / undo.sh 用到的子指令，
+# 並照 NetworkManager（nftables 後端）共享模式的已知行為改動網路：
+# 位址、路由、ip_forward、自己的 masquerade；不碰 iptables 的 FORWARD 鏈。
+set -u
+S="$MOCK_NM"; echo "$*" >> "$S/log"
+get() { sed -n "s/^$2=//p" "$S/con.$1"; }
+store() { # UUID key value ...
+  local u="$1"; shift
+  while [ $# -ge 2 ]; do
+    sed -i "/^${1//./\\.}=/d" "$S/con.$u"; echo "$1=$2" >> "$S/con.$u"; shift 2
+  done
+}
+dispatch() {
+  local d="$TSD_ROOT/etc/NetworkManager/dispatcher.d/90-ts-dongle"
+  [ -x "$d" ] && CONNECTION_UUID="$1" "$d" "$2" "$3"; return 0
+}
+down() {
+  [ -e "$S/active" ] || return 0
+  read -r u ifc < "$S/active"; rm "$S/active"
+  ip addr flush dev "$ifc" scope global; ip link set "$ifc" down
+  iptables -t nat -D POSTROUTING -j nm-mock; iptables -t nat -F nm-mock; iptables -t nat -X nm-mock
+  dispatch "$u" "$ifc" down
+}
+case "$*" in
+  "-t -f RUNNING general") echo running ;;
+  "-g GENERAL.STATE device show "*) echo "30 (disconnected)" ;;
+  "-g GENERAL.CON-UUID device show "*) [ -e "$S/active" ] && cut -d' ' -f1 "$S/active"; exit 0 ;;
+  "-g connection.uuid connection show "*) [ -e "$S/con.${!#}" ] && echo "${!#}" ;;
+  "connection add type ethernet ifname * con-name "*)
+    shift 8; [ "$1" = connection.uuid ] || exit 2; u="$2"; shift 2; : > "$S/con.$u"; store "$u" "$@" ;;
+  "connection modify uuid "*) u="$4"; shift 4; store "$u" "$@" ;;
+  "connection up uuid "*)
+    u="$4" ifc="$6"; down
+    [ "$(cat "/sys/class/net/$ifc/address")" = "$(get "$u" 802-3-ethernet.mac-address)" ] || exit 4
+    a="$(get "$u" ipv4.addresses)"; r="$(get "$u" ipv4.routes)"
+    ip link set "$ifc" up; ip addr add "$a" dev "$ifc"
+    [ -n "${MOCK_NO_ROUTE:-}" ] || ip route add "${r% *}" via "${r#* }" dev "$ifc"
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+    iptables -t nat -N nm-mock; iptables -t nat -A nm-mock -s "$a" ! -d "$a" -j MASQUERADE
+    iptables -t nat -I POSTROUTING -j nm-mock
+    echo "$u $ifc" > "$S/active"; dispatch "$u" "$ifc" up ;;
+  "connection down uuid "*) down ;;
+  "connection delete uuid "*) down; rm "$S/con.$4" ;;
+  *) echo "mock-nmcli：沒有實作：$*" >&2; exit 2 ;;
+esac

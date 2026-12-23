@@ -1,0 +1,13 @@
+# Work package D, phase 4 (docs/reports/D4-throughput.md): the WireGuard data-path crypto (ChaCha20-Poly1305 of
+# every tunnelled packet) runs from IRAM. From flash, the -O3 ChaCha20 alone (5.4 KB) and Poly1305 (3.5 KB) fill
+# most of the 16 KB instruction cache and are evicted between packets: measured on board A, sealing an 80-byte
+# packet took ~380 us and a 1280-byte one ~730 us (E measured 290 us for 1280 bytes with a warm cache).
+# hchacha20 / xchacha20 (handshake cookies only) stay in flash.
+[mapping:dongle_wg_crypto]
+archive: libmicrolink.a
+entries:
+    chacha20:chacha20 (noflash)
+    chacha20:chacha20_init (noflash)
+    poly1305-donna (noflash)
+    chacha20poly1305:chacha20poly1305_encrypt (noflash)
+    chacha20poly1305:chacha20poly1305_decrypt (noflash)

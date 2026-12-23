@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reliab <reliab@localhost>
+Date: Wed, 23 Dec 2026 20:38:29 +0800
+Subject: [PATCH 10/14] ESP32_tail: rebind retries at once and re-checks direct
+ paths
+
+Work package reliab, item 3 (the uplink comes back or changes).
+
+What:
+- ML_CMD_FORCE_RECONNECT starts the reconnect backoff again. A rebind that
+  arrived while coord was busy was answered with the old backoff (up to 16 s).
+- microlink_rebind() ends reads that still wait on the dead control and DERP
+  connections (10 s for control, 60 s for a netmap), as microlink_stop() does.
+- It signals coord after the DISCO socket is back. Coord starts with a STUN
+  probe; sent while that socket was closed it left from another one, and the
+  wrong public port was advertised until the next probe (23 s).
+- New request ML_PEER_REQ_REPROBE: direct paths keep at most 3 s of trust and
+  every endpoint is pinged at once. Before, a dead path was used for up to 15 s.
+- A changed public endpoint is sent to the peers (CallMeMaybe) at once.
+
+Why: after the PC changed its network the stick kept sending into dead paths.
+---
+ components/microlink/include/microlink.h      |  4 ++-
+ .../microlink/include/microlink_internal.h    |  4 ++-
+ components/microlink/src/microlink.c          | 30 +++++++++++++------
+ components/microlink/src/ml_coord.c           | 12 ++++++++
+ components/microlink/src/ml_wg_mgr.c          | 24 ++++++++++++++-
+ 5 files changed, 62 insertions(+), 12 deletions(-)
+
+diff --git a/components/microlink/include/microlink.h b/components/microlink/include/microlink.h
+index 92ac2c9..a81091f 100644
+--- a/components/microlink/include/microlink.h
++++ b/components/microlink/include/microlink.h
+@@ -159,7 +159,9 @@ esp_err_t microlink_start(microlink_t *ml);
+  * @param ml Handle
+  * @return ESP_OK on success
+  *
+- * Use this when switching between WiFi and cellular (or vice versa).
++ * Use this when switching between WiFi and cellular (or vice versa), or
++ * (ESP32_tail) when the same interface reaches the internet another way.
++ * Not from a MicroLink callback; blocks for about 0.3 s.
+  * Closes and reopens all sockets on the new interface while preserving:
+  * - WireGuard peer state and crypto keys
+  * - Peer table and DISCO discovery state
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index fa6b0b5..e3efb89 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -135,6 +135,7 @@ extern "C" {
+ #define ML_DISCO_PING_INTERVAL_MS       5000
+ #define ML_DISCO_HEARTBEAT_MS           3000
+ #define ML_DISCO_TRUST_DURATION_MS      15000
++#define ML_DISCO_REBIND_TRUST_MS        3000    /* ESP32_tail: left after a rebind; DERP is back by then */
+ #define ML_DISCO_PING_TIMEOUT_MS        5000
+ #define ML_DISCO_UPGRADE_INTERVAL_MS    15000
+ #define ML_DISCO_SESSION_ACTIVE_MS      45000
+@@ -303,6 +304,7 @@ typedef struct {
+         ML_PEER_SYNC_DONE,      /* end of a full peer list: drop peers not in it */
+         ML_PEER_REQ_HANDSHAKE,  /* trigger WG handshake + CallMeMaybe to vpn_ip */
+         ML_PEER_REQ_CMM_ALL,    /* paced CallMeMaybe to every active peer */
++        ML_PEER_REQ_REPROBE,    /* ESP32_tail: uplink changed, check direct paths now */
+     } action;
+     int64_t node_id;            /* tailcfg NodeID (0 = unknown) */
+     uint32_t netmap_gen;        /* full-netmap generation (0 = delta update) */
+@@ -727,7 +729,7 @@ static inline void ml_wg_mgr_wake(microlink_t *ml) {
+  * table wg_mgr publishes (wg_session_up_ip), so it is safe from any task;
+  * the answer may be up to ~100 ms old. */
+ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
+-/* Queue ML_PEER_REQ_HANDSHAKE / ML_PEER_REQ_CMM_ALL for the wg_mgr task.
++/* Queue ML_PEER_REQ_HANDSHAKE / _CMM_ALL / _REPROBE for the wg_mgr task.
+  * Non-blocking and safe from any task. Application-facing code must use
+  * this rather than touching peers[] or WireGuard state itself. */
+ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip);
+diff --git a/components/microlink/src/microlink.c b/components/microlink/src/microlink.c
+index 8fde2ba..e384850 100644
+--- a/components/microlink/src/microlink.c
++++ b/components/microlink/src/microlink.c
+@@ -835,22 +835,19 @@ esp_err_t microlink_rebind(microlink_t *ml) {
+     if (old_stun6 >= 0) ml_close_sock(old_stun6);
+     ESP_LOGI(TAG, "Rebind: closed DISCO + STUN sockets");
+ 
+-    /* Step 2: Signal coord to reconnect. ML_CMD_FORCE_RECONNECT closes
+-     * the coord socket, resets Noise state, and re-enters the
+-     * STUN → DNS → TCP → Noise → Register → MapRequest flow.
+-     * Peers and WG state are preserved. */
+-    xEventGroupClearBits(ml->events, ML_EVT_COORD_REGISTERED);
+-    ml_coord_cmd_t cmd = ML_CMD_FORCE_RECONNECT;
+-    xQueueSend(ml->coord_cmd_queue, &cmd, pdMS_TO_TICKS(100));
++    /* Step 2 (coord) now comes last, see below. */
+ 
+     /* Step 3: Signal DERP to reconnect. ML_EVT_DERP_RECONNECT triggers
+      * derp_tx_task to close TLS, then reconnect with full handshake.
+      * Pending TX packets are drained but WG state is preserved. */
+     xEventGroupClearBits(ml->events, ML_EVT_DERP_CONNECTED);
+     xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+-    ESP_LOGI(TAG, "Rebind: signaled coord + DERP to reconnect");
++    /* ESP32_tail: end a read that is still waiting on the dead connection,
++     * as microlink_stop() does */
++    ml_unblock_socket(ml->derp.sockfd);
++    ESP_LOGI(TAG, "Rebind: signaled DERP to reconnect");
+ 
+-    /* Step 4: Brief delay for coord/DERP to process reconnect signals */
++    /* Step 4: Brief delay for DERP to process the reconnect signal */
+     vTaskDelay(pdMS_TO_TICKS(200));
+ 
+     /* Step 5: Recreate DISCO UDP socket on the new interface */
+@@ -893,6 +890,21 @@ rebind_wg_update:
+     /* Step 6: Update WG output mode for new transport */
+     ml_wg_mgr_update_transport(ml);
+ 
++    /* ESP32_tail: direct paths may be dead although they are still trusted */
++    ml_wg_mgr_post_request(ml, ML_PEER_REQ_REPROBE, 0);
++
++    /* Step 2: Signal coord to reconnect. ML_CMD_FORCE_RECONNECT closes
++     * the coord socket, resets Noise state, and re-enters the
++     * STUN → DNS → TCP → Noise → Register → MapRequest flow.
++     * Peers and WG state are preserved.
++     * ESP32_tail: after step 5, because coord starts with a STUN probe. Sent
++     * while disco_sock4 is closed, it would leave from another socket and
++     * advertise that socket's port. */
++    xEventGroupClearBits(ml->events, ML_EVT_COORD_REGISTERED);
++    ml_coord_cmd_t cmd = ML_CMD_FORCE_RECONNECT;
++    xQueueSend(ml->coord_cmd_queue, &cmd, pdMS_TO_TICKS(100));
++    ml_unblock_socket(ml->coord_sock);
++
+     ESP_LOGI(TAG, "=== Rebind complete — waiting for coord+DERP reconnect ===");
+     return ESP_OK;
+ }
+diff --git a/components/microlink/src/ml_coord.c b/components/microlink/src/ml_coord.c
+index e64d891..f088090 100644
+--- a/components/microlink/src/ml_coord.c
++++ b/components/microlink/src/ml_coord.c
+@@ -3038,6 +3038,7 @@ void ml_coord_task(void *arg) {
+                 break;
+             case ML_CMD_FORCE_RECONNECT:
+                 state = COORD_RECONNECTING;
++                reconnect_attempts = 0;     /* ESP32_tail: not after the old backoff */
+                 break;
+             case ML_CMD_UPDATE_ENDPOINTS:
+                 /* TODO: Send endpoint update on existing H2 connection */
+@@ -3311,6 +3312,14 @@ void ml_coord_task(void *arg) {
+                             }
+                         } else {
+                             /* Periodic re-probe — update primary result */
++                            if (pub_ip != ml->stun_public_ip || pub_port != ml->stun_public_port) {
++                                /* ESP32_tail: tell the peers at once, not only
++                                 * through the control plane */
++                                ESP_LOGI(TAG, "Public endpoint changed");
++                                ml->stun_public_ip = pub_ip;
++                                ml->stun_public_port = pub_port;
++                                ml_wg_mgr_post_request(ml, ML_PEER_REQ_CMM_ALL, 0);
++                            }
+                             ml->stun_public_ip = pub_ip;
+                             ml->stun_public_port = pub_port;
+                             ml->stun_retry_count = 0;
+@@ -3534,6 +3543,9 @@ void ml_coord_task(void *arg) {
+                         ml->state = ML_STATE_IDLE;
+                         break;
+                     }
++                    if (wake_cmd == ML_CMD_FORCE_RECONNECT) {
++                        reconnect_attempts = 0;     /* ESP32_tail */
++                    }
+                 }
+ 
+                 reconnect_attempts++;
+diff --git a/components/microlink/src/ml_wg_mgr.c b/components/microlink/src/ml_wg_mgr.c
+index 06782e2..8d62004 100644
+--- a/components/microlink/src/ml_wg_mgr.c
++++ b/components/microlink/src/ml_wg_mgr.c
+@@ -1283,6 +1283,24 @@ static void sweep_stale_peers(microlink_t *ml, uint32_t gen) {
+     }
+ }
+ 
++/* ESP32_tail: the uplink changed (microlink_rebind). A direct path that died
++ * with it stays trusted for up to ML_DISCO_TRUST_DURATION_MS and swallows the
++ * tunnel's packets. Leave it only the time DERP needs to come back and ping
++ * every endpoint now; a PONG restores the full trust. */
++static void reprobe_direct_paths(microlink_t *ml) {
++    uint64_t now = ml_get_time_ms();
++    for (int i = 0; i < ml->peer_count; i++) {
++        ml_peer_t *p = &ml->peers[i];
++        if (!p->active) continue;
++        p->last_upgrade_ms = 0;     /* on DERP: look for a direct path on the next ticks */
++        if (!p->has_direct_path) continue;
++        if (p->trust_until_ms > now + ML_DISCO_REBIND_TRUST_MS) {
++            p->trust_until_ms = now + ML_DISCO_REBIND_TRUST_MS;
++        }
++        disco_ping_round(ml, i, true);
++    }
++}
++
+ static void process_peer_updates(microlink_t *ml) {
+     ml_peer_update_t *update;
+     /* One flash write for everything this drain changes in the peer cache
+@@ -1312,6 +1330,9 @@ static void process_peer_updates(microlink_t *ml) {
+             ml->cmm_sweep_active = true;
+             ml->cmm_sweep_next = 0;
+             break;
++        case ML_PEER_REQ_REPROBE:
++            reprobe_direct_paths(ml);
++            break;
+         }
+         free(update);
+     }
+@@ -1348,7 +1369,8 @@ static void cmm_sweep_step(microlink_t *ml) {
+ 
+ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
+     if (!ml || !ml->peer_update_queue) return ESP_ERR_INVALID_STATE;
+-    if (action != ML_PEER_REQ_HANDSHAKE && action != ML_PEER_REQ_CMM_ALL) {
++    if (action != ML_PEER_REQ_HANDSHAKE && action != ML_PEER_REQ_CMM_ALL &&
++        action != ML_PEER_REQ_REPROBE) {
+         return ESP_ERR_INVALID_ARG;
+     }
+     ml_peer_update_t *req = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+-- 
+2.49.0.windows.1
+

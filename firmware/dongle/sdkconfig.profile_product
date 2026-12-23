@@ -1,0 +1,16 @@
+# Product image (D9): no Wi-Fi; the host shares its connection (Windows ICS addresses, the Linux script
+# uses the same). Hardware entropy from the start of app_main (D29) and again in MicroLink (D8).
+CONFIG_DONGLE_PROFILE_PRODUCT=y
+CONFIG_USB_NCM_ADDR_STATIC=y
+CONFIG_USB_NCM_IP="192.168.137.2"
+CONFIG_USB_NCM_NETMASK="255.255.255.0"
+CONFIG_USB_NCM_GATEWAY="192.168.137.1"
+CONFIG_USB_NCM_DNS="192.168.137.1"
+# Repeated crashes: wait 10 s, 20 s ... 10 min and start again, instead of staying in ROM download mode
+CONFIG_USB_RECOVERY_CRASH_BACKOFF=y
+# Off until it has been tried on a spare board: it deletes the node key when the control plane calls it expired. Board A's
+# key does not expire (switched off in the admin console), so it has nothing to gain from it.
+# CONFIG_DONGLE_REKEY_EXPIRED is not set
+# SSH stays responsive while a large transfer runs (dongle_tcpwin.c); value chosen by measurement
+CONFIG_DONGLE_TCPWIN=y
+CONFIG_DONGLE_TCPWIN_DELAY_MS=30

@@ -1,0 +1,3 @@
+# Stage 1: prove the timer way back without TinyUSB
+CONFIG_M2_RECOVERY_ONLY=y
+CONFIG_USB_RECOVERY_TIMER_S=25

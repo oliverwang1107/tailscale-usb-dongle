@@ -1,0 +1,14 @@
+# Test image (D27): Wi-Fi station is the uplink. USB side 192.168.78.1/24 (board C runs B's image on .77,
+# ICS uses .137). STATIC mode in the USB component so that its DHCP server stays off; components/dongle_net
+# runs the DHCP server (no router, no DNS, optional classless route).
+CONFIG_DONGLE_PROFILE_TEST=y
+CONFIG_USB_NCM_ADDR_STATIC=y
+CONFIG_USB_NCM_IP="192.168.78.1"
+CONFIG_USB_NCM_NETMASK="255.255.255.0"
+CONFIG_USB_NCM_GATEWAY="0.0.0.0"
+CONFIG_USB_NCM_DNS="0.0.0.0"
+# Phase 4: throughput measurement (components/dongle_net/dongle_perf.c, MicroLink patch 0007). Test images only.
+CONFIG_DONGLE_PERF=y
+CONFIG_ML_PERF_HOOKS=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U64=y

@@ -1,0 +1,2 @@
+# The HMAC key in eFuse BLOCK_KEY5, burnt by hand before. Nothing here writes an eFuse.
+CONFIG_DONGLE_NVS_ENC_KEY_ID=5

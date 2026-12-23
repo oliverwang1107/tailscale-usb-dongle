@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reliab <reliab@localhost>
+Date: Wed, 23 Dec 2026 20:38:35 +0800
+Subject: [PATCH 13/14] ESP32_tail: notice an expired node key
+
+Work package reliab, item 2 (node key expires, no auth key since D36).
+
+What:
+- RegisterResponse.NodeKeyExpired is read, as Tailscale's direct.go does, and
+  ends in AUTH_FAILED with key_expired set. It was ignored: registration then
+  looked like a success.
+- Expired and KeyExpiry of the self node are also read from long-poll messages
+  (only the first netmap was looked at).
+- The server's clock comes from MapResponse.ControlTime. When KeyExpiry has
+  passed while we are connected, coord registers once more to hear the server's
+  answer.
+- microlink_key_expired() tells the application. It has to replace the node key
+  and start again; tailcfg: "if true, the NodeKey needs to be replaced".
+- The date parser moved to ml_recovery.h and has tests.
+---
+ components/microlink/include/microlink.h      | 10 +++
+ .../microlink/include/microlink_internal.h    |  4 +-
+ components/microlink/src/microlink.c          |  4 +
+ components/microlink/src/ml_coord.c           | 76 ++++++++++++-------
+ components/microlink/src/ml_recovery.h        | 29 +++++++
+ test/host/test_recovery.c                     | 20 +++++
+ 6 files changed, 114 insertions(+), 29 deletions(-)
+
+diff --git a/components/microlink/include/microlink.h b/components/microlink/include/microlink.h
+index a81091f..2c5b0dc 100644
+--- a/components/microlink/include/microlink.h
++++ b/components/microlink/include/microlink.h
+@@ -174,6 +174,16 @@ esp_err_t microlink_start(microlink_t *ml);
+  */
+ esp_err_t microlink_rebind(microlink_t *ml);
+ 
++/**
++ * @brief ESP32_tail: has the control plane said that the node key expired?
++ *
++ * MicroLink cannot go on with an expired node key: a new login needs a new
++ * one. The application has to remove "wg_private" and "wg_public" from the NVS
++ * namespace "microlink" and start again (microlink_init() makes new ones). The
++ * machine key stays, so it is still the same device for the control plane.
++ */
++bool microlink_key_expired(const microlink_t *ml);
++
+ /**
+  * @brief Stop and disconnect from Tailscale
+  * @param ml Handle
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index eeab483..acf8ced 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -612,7 +612,9 @@ struct microlink_s {
+ 
+     /* Key expiry (parsed from MapResponse self-node) */
+     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
+-    bool key_expired;               /* true if Node.Expired == true */
++    bool key_expired;               /* Node.Expired or RegisterResponse.NodeKeyExpired */
++    int64_t control_epoch_base;     /* ESP32_tail: Unix time at ml_get_time_ms() == 0, 0 = unknown */
++    int64_t key_expiry_checked;     /* ESP32_tail: key_expiry_epoch coord has already asked about */
+ 
+     /* Resolved timing (set during init from config, 0 = default) */
+     uint32_t t_disco_heartbeat_ms;
+diff --git a/components/microlink/src/microlink.c b/components/microlink/src/microlink.c
+index e384850..36bdc98 100644
+--- a/components/microlink/src/microlink.c
++++ b/components/microlink/src/microlink.c
+@@ -1019,6 +1019,10 @@ microlink_state_t microlink_get_state(const microlink_t *ml) {
+     return ml ? ml->state : ML_STATE_IDLE;
+ }
+ 
++bool microlink_key_expired(const microlink_t *ml) {
++    return ml && ml->key_expired;
++}
++
+ bool microlink_is_connected(const microlink_t *ml) {
+     return ml && ml->state == ML_STATE_CONNECTED;
+ }
+diff --git a/components/microlink/src/ml_coord.c b/components/microlink/src/ml_coord.c
+index 2dab0c1..856ca1c 100644
+--- a/components/microlink/src/ml_coord.c
++++ b/components/microlink/src/ml_coord.c
+@@ -1362,6 +1362,14 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
+         if (followup) return ML_REG_PENDING;
+         return ML_REG_AUTH_FAILED;
+     }
++    /* ESP32_tail: as direct.go, before looking at AuthURL. Asking again with
++     * this key only gets the same answer, see microlink_key_expired(). */
++    if (cJSON_IsTrue(cJSON_GetObjectItem(resp_json, "NodeKeyExpired"))) {
++        ESP_LOGE(TAG, "Control plane says the node key has expired");
++        cJSON_Delete(resp_json);
++        ml->key_expired = true;
++        return ML_REG_AUTH_FAILED;
++    }
+     cJSON *authorized = cJSON_GetObjectItem(resp_json, "MachineAuthorized");
+     bool is_authorized = authorized && cJSON_IsTrue(authorized);
+ 
+@@ -1853,11 +1861,23 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
+     return count;
+ }
+ 
++static void parse_key_expiry(microlink_t *ml, cJSON *node);
++
++/* ESP32_tail: the device has no clock of its own; the control plane sends its
++ * time with some MapResponses. */
++static void parse_control_time(microlink_t *ml, cJSON *map_json) {
++    int64_t t;
++    if (ml_rfc3339_epoch(cJSON_GetStringValue(cJSON_GetObjectItem(map_json, "ControlTime")), &t)) {
++        ml->control_epoch_base = t - (int64_t)(ml_get_time_ms() / 1000);
++    }
++}
++
+ /* Ingest the self-node info (VPN IP / HomeDERP / KeyExpiry / Expired) from
+  * a MapResponse. Shared parser called from both paths — the Stream=false
+  * one-shot fetch and the streaming_map_fetch initial netmap (extracted from
+  * do_fetch_peers). */
+ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
++    parse_control_time(ml, map_json);
+     cJSON *node = cJSON_GetObjectItem(map_json, "Node");
+     if (!node) return;
+ 
+@@ -1911,31 +1931,20 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
+         ESP_LOGI(TAG, "Our WG pubkey (local):  nodekey:%.32s...", our_hex);
+     }
+ 
++    parse_key_expiry(ml, node);
++}
++
++/* ESP32_tail: also for the self node in a long-poll message, so that a key that
++ * expires or is extended while we are connected is noticed. No KeyExpiry means
++ * that the key does not expire. */
++static void parse_key_expiry(microlink_t *ml, cJSON *node) {
+     /* Parse KeyExpiry (ISO 8601: "YYYY-MM-DDTHH:MM:SSZ") */
+-    cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
+-    if (key_expiry && key_expiry->valuestring) {
+-        int yr, mo, dy, hr, mn, sc;
+-        if (sscanf(key_expiry->valuestring, "%d-%d-%dT%d:%d:%d",
+-                   &yr, &mo, &dy, &hr, &mn, &sc) >= 6 &&
+-            yr >= 1970 && yr <= 2200 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 &&
+-            hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59 && sc >= 0 && sc <= 60) {
+-            /* Simple epoch calculation (approximate, no leap second) */
+-            /* Days from year 1970 */
+-            int64_t days = 0;
+-            for (int y = 1970; y < yr; y++) {
+-                days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
+-            }
+-            static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
+-            for (int m = 1; m < mo; m++) {
+-                days += mdays[m];
+-                if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
+-            }
+-            days += dy - 1;
+-            ml->key_expiry_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
+-            char epoch_str[21];
+-            ESP_LOGI(TAG, "Key expiry: %s (epoch: %s)", key_expiry->valuestring,
+-                     i64_to_str(epoch_str, ml->key_expiry_epoch));
+-        }
++    const char *key_expiry = cJSON_GetStringValue(cJSON_GetObjectItem(node, "KeyExpiry"));
++    ml->key_expiry_epoch = 0;
++    if (ml_rfc3339_epoch(key_expiry, &ml->key_expiry_epoch)) {
++        char epoch_str[21];
++        ESP_LOGI(TAG, "Key expiry: %s (epoch: %s)", key_expiry,
++                 i64_to_str(epoch_str, ml->key_expiry_epoch));
+     }
+ 
+     /* Check Expired flag */
+@@ -2507,9 +2516,12 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
+     ESP_LOGD(TAG, "Long-poll MapResponse update (%u bytes)", (unsigned)len);
+     log_map_health(update_json);
+ 
++    parse_control_time(ml, update_json);
++
+     /* Update VPN IP if present */
+     cJSON *node = cJSON_GetObjectItem(update_json, "Node");
+     if (node) {
++        parse_key_expiry(ml, node);
+         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
+         if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
+         if (addresses && cJSON_GetArraySize(addresses) > 0) {
+@@ -3466,10 +3478,18 @@ void ml_coord_task(void *arg) {
+                             state = COORD_RECONNECTING;
+                             break;
+                         }
+-                        /* Warn 1 hour before expiry (rough uptime-based check) */
+-                        /* Note: key_expiry_epoch is absolute Unix time, we compare with
+-                         * approximate boot-relative time. For accurate check we'd need
+-                         * SNTP, but this catches the Expired flag from the server. */
++                        /* ESP32_tail: the server need not say so while we are
++                         * connected. Once the time is up (by the server's own
++                         * clock), register again to hear its answer, once per
++                         * expiry time. */
++                        if (ml->control_epoch_base &&
++                            ml->control_epoch_base + (int64_t)(now / 1000) > ml->key_expiry_epoch &&
++                            ml->key_expiry_checked != ml->key_expiry_epoch) {
++                            ml->key_expiry_checked = ml->key_expiry_epoch;
++                            ESP_LOGW(TAG, "Key expiry time reached, registering again to check");
++                            state = COORD_RECONNECTING;
++                            break;
++                        }
+                     }
+                 }
+ 
+diff --git a/components/microlink/src/ml_recovery.h b/components/microlink/src/ml_recovery.h
+index 00fe8eb..18104e4 100644
+--- a/components/microlink/src/ml_recovery.h
++++ b/components/microlink/src/ml_recovery.h
+@@ -6,6 +6,7 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdio.h>
+ 
+ /* Wait after `rounds` (>= 1) failed rounds of DERP connects: 2, 4, 8, 16, then
+  * every 30 s. */
+@@ -23,6 +24,34 @@ static inline uint32_t ml_refused_wait_ms(uint32_t refusals) {
+     return minutes[refusals - 1] * 60000u;
+ }
+ 
++/* "YYYY-MM-DDTHH:MM:SS[.fff]Z" (Go's time.Time in UTC) to Unix seconds. False
++ * for anything else, for other time zones and for Go's zero time (year 1). */
++static inline bool ml_rfc3339_epoch(const char *s, int64_t *out) {
++    static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
++    int yr, mo, dy, hr, mn, sc, len = 0;
++    if (!s || sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d%n", &yr, &mo, &dy, &hr, &mn, &sc, &len) != 6 || !len ||
++        yr < 1970 || yr > 2200 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
++        hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60) {
++        return false;
++    }
++    s += len;
++    if (*s == '.') {
++        do s++; while (*s >= '0' && *s <= '9');
++    }
++    if (s[0] != 'Z' || s[1]) return false;
++
++    int64_t days = 0;
++    for (int y = 1970; y < yr; y++) {
++        days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
++    }
++    for (int m = 1; m < mo; m++) {
++        days += mdays[m - 1];
++        if (m == 2 && yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0)) days++;
++    }
++    *out = (days + dy - 1) * 86400 + hr * 3600 + mn * 60 + sc;
++    return true;
++}
++
+ typedef enum {
+     ML_LIVE_OK,
+     ML_LIVE_PING,       /* nothing heard for idle_ms: send a ping */
+diff --git a/test/host/test_recovery.c b/test/host/test_recovery.c
+index 0319aac..75d21c0 100644
+--- a/test/host/test_recovery.c
++++ b/test/host/test_recovery.c
+@@ -26,6 +26,25 @@ static void test_refused(void) {
+     CHECK(ml_refused_wait_ms(1000000) == 600000);
+ }
+ 
++static void test_time(void) {
++    int64_t t = -1;
++    CHECK(ml_rfc3339_epoch("1970-01-01T00:00:00Z", &t) && t == 0);
++    CHECK(ml_rfc3339_epoch("2000-02-29T12:00:00Z", &t) && t == 951825600);
++    CHECK(ml_rfc3339_epoch("2000-03-01T00:00:00Z", &t) && t == 951868800);
++    CHECK(ml_rfc3339_epoch("2026-12-23T01:02:03Z", &t) && t == 1797987723);
++    CHECK(ml_rfc3339_epoch("2026-12-23T01:02:03.123456789Z", &t) && t == 1797987723);
++    CHECK(ml_rfc3339_epoch("2100-03-01T00:00:00Z", &t) && t == 4107542400);     /* no leap year */
++    t = 7;
++    CHECK(!ml_rfc3339_epoch("0001-01-01T00:00:00Z", &t));       /* key expiry is off */
++    CHECK(!ml_rfc3339_epoch("2026-12-23T01:02:03+08:00", &t));
++    CHECK(!ml_rfc3339_epoch("2026-12-23T01:02:03", &t));
++    CHECK(!ml_rfc3339_epoch("2026-13-23T01:02:03Z", &t));
++    CHECK(!ml_rfc3339_epoch("2026-12-23", &t));
++    CHECK(!ml_rfc3339_epoch("", &t));
++    CHECK(!ml_rfc3339_epoch(NULL, &t));
++    CHECK(t == 7);
++}
++
+ static void test_live(void) {
+     const uint32_t idle = 15000, tmo = 10000;
+     CHECK(ml_live_check(100000, 90000, 0, idle, tmo) == ML_LIVE_OK);
+@@ -52,6 +71,7 @@ static void test_live(void) {
+ int main(void) {
+     test_derp_retry();
+     test_refused();
++    test_time();
+     test_live();
+     printf(failures ? "%d FAILED\n" : "recovery: all passed\n", failures);
+     return failures ? 1 : 0;
+-- 
+2.49.0.windows.1
+

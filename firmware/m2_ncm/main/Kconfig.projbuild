@@ -1,0 +1,5 @@
+menu "M2 NCM test app"
+    config M2_RECOVERY_ONLY
+        bool "Do not start TinyUSB; only test usb_recovery"
+        default n
+endmenu
