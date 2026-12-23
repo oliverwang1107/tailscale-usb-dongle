@@ -41,6 +41,7 @@ enters ROM download mode.
 
 * `tools\board.py` find the board by MAC; console, log (redacted, D23), download/touch, app-only flash.
 * `tools\recovery_test.py` the recovery sequence (download, touch, boot timer, each followed by an app flash).
+* `tools\crash_test.py` `rebind` and a crash loop; needs an image built with `CONFIG_DONGLE_TEST_FAULTS=y`.
 * `tools\hwtest.py` PC-side measurements: adapter, first ping after boot (D6), PC vs stick ping, DF/MTU, load.
 * `tools\netstate.ps1` read-only snapshot of routes, DNS servers, adapters, Tailscale state.
 * `tools\tunnel_iperf.ps1` TCP throughput through the tunnel and the MSS clamp under real TCP; needs
