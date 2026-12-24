@@ -103,6 +103,18 @@ powershell -ExecutionPolicy Bypass -File .\Undo-Dongle.ps1           # 還原
 
 它會改到的每一項，以及 Linux 的做法，見 [host/README.md](host/README.md)。
 
+## 燈號
+
+| 燈 | 意思 |
+| --- | --- |
+| 亮著不閃 | 已連上 tailnet |
+| 慢閃（一秒亮、一秒暗） | 電腦沒有把網路分享給它，或電腦沒有網路 |
+| 快閃 | 剛插上，或正在連線 |
+| 連閃兩下，停一下 | 需要處理：還沒登記、要重新登入、被拒絕，或一直當機。主控台會說明 |
+| 不亮 | 電腦在睡眠，或沒有在用這張網卡 |
+
+用的是 XIAO ESP32-S3 的使用者 LED（GPIO 21）。其他板子改 `CONFIG_DONGLE_LED_GPIO`，沒有 LED 就設成 -1。亮度可以用 `firmware\dongle\tools\led_try.ps1` 邊看邊調。
+
 ## 限制權限
 
 開始日常使用之前，先限制隨身棒能連到哪裡：遺失時，撿到的人就只能嘗試 SSH。規則範例和檢查方法見 [docs/ACL.md](docs/ACL.md)。

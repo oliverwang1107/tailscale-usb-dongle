@@ -3,12 +3,14 @@
  *  - link_sup.c: when the uplink is probed and when MicroLink has to reconnect;
  *  - link_stun.c: the probe itself;
  *  - usb_recovery_backoff.h: waits after repeated crashes;
- *  - dongle_rekey.h: when an expired node key may be replaced.
- * No stubs: all four are plain C without ESP-IDF.
+ *  - dongle_rekey.h: when an expired node key may be replaced;
+ *  - led_pattern.c: what the status LED shows.
+ * No stubs: all of them are plain C without ESP-IDF.
  */
 #include <stdio.h>
 #include <string.h>
 #include "dongle_rekey.h"
+#include "led_pattern.h"
 #include "link_stun.h"
 #include "link_sup.h"
 #include "usb_recovery_backoff.h"
@@ -363,6 +365,82 @@ static void test_names(void)
     CHECK(!strcmp(link_sup_reason_name((link_sup_reason_t)99), "?"));
 }
 
+/* ---------------------------------------------------------------- status LED */
+
+/* how often it goes on in ms, and for how long altogether */
+static void led_count(led_state_t st, uint32_t ms, int *starts, int *on_ms, unsigned *max)
+{
+    unsigned was = 0;
+    *starts = *on_ms = 0;
+    *max = 0;
+    for (uint32_t t = 0; t < ms; t += 50) {
+        const unsigned v = led_level(st, t, (led_levels_t){.steady = 7, .blink = 60});
+        CHECK(v <= 100);
+        *starts += v && !was;
+        *on_ms += v ? 50 : 0;
+        if (v > *max) *max = v;
+        was = v;
+    }
+}
+
+static void test_led(void)
+{
+    /* the normal way: plugged in, card taken, no sharing yet, sharing, connected */
+    led_input_t in = {.uptime_s = 1};
+    CHECK(led_pick(&in) == LED_START);
+    in.usb_up = in.usb_was_up = true;
+    CHECK(led_pick(&in) == LED_CONNECTING);             /* the watcher does not run yet: nothing known */
+    in.uplink_known = in.uplink_waiting = true;
+    in.waiting_s = LED_WAIT_MAX_S - 1;
+    CHECK(led_pick(&in) == LED_CONNECTING);             /* the first answer takes a few seconds */
+    in.waiting_s = LED_WAIT_MAX_S;
+    CHECK(led_pick(&in) == LED_NO_INTERNET);
+    in.uplink_waiting = false;                          /* lost later: at once, the watcher has waited already */
+    in.waiting_s = 0;
+    CHECK(led_pick(&in) == LED_NO_INTERNET);
+    in.uplink_ok = true;
+    CHECK(led_pick(&in) == LED_CONNECTING);
+    in.connected = true;
+    CHECK(led_pick(&in) == LED_CONNECTED);
+    /* the PC loses its internet: MicroLink still says connected for a while */
+    in.uplink_ok = false;
+    CHECK(led_pick(&in) == LED_NO_INTERNET);
+    /* the PC sleeps, also right after the start */
+    in.usb_up = false;
+    CHECK(led_pick(&in) == LED_OFF);
+    /* nobody takes the card */
+    in = (led_input_t){.uptime_s = LED_START_MAX_S};
+    CHECK(led_pick(&in) == LED_OFF);
+    /* a login needs the internet first */
+    in = (led_input_t){.usb_up = true, .usb_was_up = true, .uplink_known = true, .needs_user = true};
+    CHECK(led_pick(&in) == LED_NO_INTERNET);
+    in.uplink_ok = true;
+    CHECK(led_pick(&in) == LED_ATTENTION);
+    in = (led_input_t){.usb_up = true, .usb_was_up = true, .needs_user = true};     /* no node key: no watcher */
+    CHECK(led_pick(&in) == LED_ATTENTION);
+    in = (led_input_t){.fault = true};
+    CHECK(led_pick(&in) == LED_ATTENTION);
+
+    int n, on;
+    unsigned max;
+    led_count(LED_OFF, 6000, &n, &on, &max);
+    CHECK(n == 0 && on == 0);
+    led_count(LED_START, 6000, &n, &on, &max);          /* only "connected" is on without a pause */
+    CHECK(n == 20 && on == 3000 && max == 60);
+    led_count(LED_CONNECTED, 6000, &n, &on, &max);
+    CHECK(n == 1 && on == 6000 && max == 7);
+    led_count(LED_NO_INTERNET, 6000, &n, &on, &max);
+    CHECK(n == 3 && on == 3000);
+    led_count(LED_CONNECTING, 6000, &n, &on, &max);
+    CHECK(n == 20 && on == 3000);
+    led_count(LED_ATTENTION, 6000, &n, &on, &max);
+    CHECK(n == 6 && on == 900);
+    CHECK(led_level(LED_ATTENTION, 4294967295u, LED_LEVELS_DEFAULT) == 0 && led_level((led_state_t)99, 0, LED_LEVELS_DEFAULT) == 0);
+    led_state_t st = LED_OFF;
+    CHECK(led_state_from_name("no-internet", &st) && st == LED_NO_INTERNET && !led_state_from_name("x", &st));
+    CHECK(!strcmp(led_state_name(LED_ATTENTION), "attention") && !strcmp(led_state_name((led_state_t)99), "?"));
+}
+
 int main(void)
 {
     test_backoff();
@@ -373,6 +451,7 @@ int main(void)
     test_sup_silent_loss();
     test_sup_address();
     test_names();
+    test_led();
     printf(failures ? "%d FAILED\n" : "test_reliab: all passed\n", failures);
     return failures != 0;
 }

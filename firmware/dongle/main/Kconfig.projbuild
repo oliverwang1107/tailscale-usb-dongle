@@ -46,6 +46,18 @@ menu "Dongle (work package D)"
             product: with a console program open, every line is USB traffic that keeps the
             host busy.
 
+    config DONGLE_LED_GPIO
+        int "GPIO of the status LED, -1 = none"
+        range -1 48
+        default 21
+        help
+            21 is the user LED of the XIAO ESP32-S3. What it shows: components/dongle_led/include/led_pattern.h.
+
+    config DONGLE_LED_ACTIVE_LOW
+        bool "The status LED is on when the GPIO is low"
+        depends on DONGLE_LED_GPIO >= 0
+        default y
+
     config DONGLE_UPLINK_WATCH
         bool "Watch the uplink and reconnect as soon as it is back or has changed"
         depends on DONGLE_PROFILE_PRODUCT

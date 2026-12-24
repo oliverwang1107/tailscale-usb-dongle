@@ -2,7 +2,7 @@
 idf_component_register(SRCS "main.c" "secrets.c"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES microlink nvs_flash esp_wifi esp_netif esp_event esp_timer lwip
-                                     bootloader_support usb_recovery usb_ncm_netif dongle_net dongle_link dongle_dns dongle_nvs)
+                                     bootloader_support usb_recovery usb_ncm_netif dongle_net dongle_link dongle_led dongle_dns dongle_nvs)
 
 # Wi-Fi name, password and auth key: secrets/tailnet.env -> build/secrets/tailnet_secrets.h
 # (same as firmware/m1_wifi; only secrets.c sees the generated header)

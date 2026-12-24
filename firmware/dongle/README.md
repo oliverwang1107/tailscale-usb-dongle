@@ -37,6 +37,20 @@ stick's own ping · `route none|121|249|both` · `mtu <0|576-1500>` DHCP option 
 Windows 11 ignores it, docs/reports/D3-mtu.md) · `register` · `rebind` make all tailnet connections again now · from B's component: `download`, `reboot`, `timer <s>`, `stats`, `help`. The 1200-baud touch also
 enters ROM download mode.
 
+## Status LED
+
+`components/dongle_led`, the user LED of the XIAO ESP32-S3 (`CONFIG_DONGLE_LED_GPIO`, -1 = none). `st` prints the state as `led=`.
+Console, until the next reboot: `led 8` brightness in percent while connected, `led 8 50` also of the blinking, `led attention 5` shows a
+state for 5 s. `tools\led_try.ps1` does the same with a menu.
+
+| `led=` | LED | Meaning |
+| --- | --- | --- |
+| `connected` | on | tailnet connected |
+| `no-internet` | slow blink | the PC does not share its internet, or has none |
+| `connecting`, `start` | fast blink | on the way to the tailnet; just powered, the PC has not taken the network card yet (15 s at most) |
+| `attention` | two short blinks, pause | no node key, login wanted, refused, NVS closed, or waiting after repeated crashes |
+| `off` | off | the PC sleeps or does not use the card |
+
 ## Tools
 
 * `tools\board.py` find the board by MAC; console, log (redacted, D23), download/touch, app-only flash.

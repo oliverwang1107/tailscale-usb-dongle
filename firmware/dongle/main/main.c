@@ -49,6 +49,7 @@
 #include "ml_filter.h"
 #include "usb_recovery.h"
 #include "usb_ncm_netif.h"
+#include "dongle_led.h"
 #include "dongle_link.h"
 #include "dongle_net.h"
 #include "dongle_nvs.h"
@@ -103,6 +104,7 @@ static EventGroupHandle_t s_evt;
 static QueueHandle_t s_cmdq;
 static microlink_t *s_ml;
 static uint32_t s_wifi_lost, s_ts_connected, s_ts_reconnecting;
+static bool s_nvs_closed, s_wait_register;  /* the user has to do something: shown by the LED */
 static int64_t s_last_health_us, s_last_poll_us, s_last_url_us;
 static const char *const STATE[] = {"IDLE", "WIFI_WAIT", "CONNECTING", "REGISTERING", "CONNECTED",
                                     "RECONNECTING", "ERROR", "AUTH_FAILED", "NEEDS_LOGIN"};
@@ -332,6 +334,34 @@ static void link_watch_start(void) { }
 static void print_uplink(void) { }
 #endif
 
+/* ---- status LED (components/dongle_led) ---- */
+
+static void update_led(void)
+{
+    static bool usb_was_up;
+    static int64_t waiting_since_ms;
+    const microlink_state_t ts = s_ml ? microlink_get_state(s_ml) : ML_STATE_IDLE;
+    led_input_t in = {
+        .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000),
+        .usb_up = usb_ncm_is_link_up(),
+        .fault = s_nvs_closed || usb_recovery_backoff_left_s() > 0,
+        .needs_user = s_wait_register || ts == ML_STATE_NEEDS_LOGIN || ts == ML_STATE_AUTH_FAILED,
+        .connected = ts == ML_STATE_CONNECTED,
+    };
+    in.usb_was_up = usb_was_up |= in.usb_up;
+#if CONFIG_DONGLE_UPLINK_WATCH
+    dongle_link_stats_t l;
+    dongle_link_get_stats(&l);
+    in.uplink_ok = l.state == LINK_SUP_OK || l.state == LINK_SUP_DOUBT;
+    in.uplink_waiting = l.state == LINK_SUP_WAIT;
+    if (!in.uplink_waiting) waiting_since_ms = now_ms();
+    in.waiting_s = (uint32_t)((now_ms() - waiting_since_ms) / 1000);
+    /* Connected although the probe never got an answer: this network blocks UDP, so the probe says nothing */
+    in.uplink_known = l.state != LINK_SUP_NO_LINK && (l.answers || !in.connected);
+#endif
+    dongle_led_update(&in);
+}
+
 /* ---- counters ---- */
 
 static void print_counters(void)
@@ -453,10 +483,11 @@ static void print_login_url(void)
 static void print_health(void)
 {
     ESP_LOGI(TAG, "HEALTH up=%llds state=%s wifi_lost=%lu connected=%lu reconnecting=%lu rssi=%d usb_link=%d "
-             "recovery_timer=%lus",
+             "recovery_timer=%lus led=%s",
              esp_timer_get_time() / 1000000, s_ml ? state_name(microlink_get_state(s_ml)) : "-",
              (unsigned long)s_wifi_lost, (unsigned long)s_ts_connected, (unsigned long)s_ts_reconnecting,
-             wifi_rssi(), usb_ncm_is_link_up(), (unsigned long)usb_recovery_timer_left_s());
+             wifi_rssi(), usb_ncm_is_link_up(), (unsigned long)usb_recovery_timer_left_s(),
+             led_state_name(dongle_led_state()));
     print_heap();
     print_counters();
     dongle_nvs_log_status();
@@ -593,6 +624,24 @@ static unsigned parse_routes(const char *a)
 }
 #endif
 
+/* "led": brightness; "led <connected %> [blink %]"; "led <state> [seconds]" shows a state. All until the next reboot. */
+static void led_command(const char *line)
+{
+    char word[16] = "";
+    int a = 0, b = 0;
+    led_state_t st;
+    led_levels_t lv = dongle_led_get_levels();
+    const int n = sscanf(line, "%*s %d %d", &a, &b);
+    if (n >= 1 && a >= 0 && a <= 100 && b >= 0 && b <= 100) {
+        lv.steady = (uint8_t)a;
+        if (n == 2) lv.blink = (uint8_t)b;
+        dongle_led_set_levels(lv);
+    } else if (n < 1 && sscanf(line, "%*s %15s %d", word, &a) >= 1 && led_state_from_name(word, &st)) {
+        dongle_led_show(st, a > 0 && a <= 60 ? a : 5);
+    }
+    ESP_LOGI(TAG, "LED state=%s connected=%u%% blink=%u%%", led_state_name(dongle_led_state()), lv.steady, lv.blink);
+}
+
 static void run_command(const char *line)
 {
     char word[16] = "";
@@ -609,6 +658,8 @@ static void run_command(const char *line)
     } else if (!strcmp(word, "register")) {
         ESP_LOGW(TAG, "REGISTER allowed from the console");
         xEventGroupSetBits(s_evt, EVT_REGISTER);
+    } else if (!strcmp(word, "led")) {
+        led_command(line);
     } else if (!strcmp(word, "peers")) {
         print_peers();
     } else if (!strcmp(word, "sping")) {
@@ -674,7 +725,7 @@ static void run_command(const char *line)
         ESP_LOGI(TAG, "DHCP option 26 = %d until reboot (0 = not offered); applies at the next DHCP exchange", a);
 #endif
     } else {
-        usb_ncm_console_printf("st | stack | peers | sping [count] [size] [interval_ms]"
+        usb_ncm_console_printf("st | stack | peers | led [<%%>|<state>] | sping [count] [size] [interval_ms]"
 #if CONFIG_DONGLE_PROFILE_TEST
                                " | route none|121|249|both | mtu <0|576-1500>"
 #endif
@@ -700,6 +751,7 @@ static void service(uint32_t ms)
         if (xQueueReceive(s_cmdq, &c, pdMS_TO_TICKS(left_ms)) == pdTRUE) {
             run_command(c.line);
         }
+        update_led();
         int64_t t = esp_timer_get_time();
         if (t - s_last_poll_us >= 1000000) {
             s_last_poll_us = t;
@@ -746,6 +798,7 @@ void app_main(void)
         s_rekey.magic = REKEY_MAGIC;
         s_rekey.done = 0;
     }
+    (void)dongle_led_start();       /* logs a failure itself; never worth a reboot */
     fault_point(true);
 #if CONFIG_DONGLE_PROFILE_PRODUCT
     bootloader_random_enable();     /* D29: lwIP draws random numbers during init; no Wi-Fi/ADC in this image */
@@ -799,6 +852,7 @@ void app_main(void)
     if (nvs_err != ESP_OK) {
         /* Without its NVS MicroLink would make new keys and register a second node. The console says why ("st"). */
         ESP_LOGE(TAG, "NVS closed: the tailnet stays off");
+        s_nvs_closed = true;
         for (;;) service(1000);
     }
     uplink_start();
@@ -815,7 +869,9 @@ void app_main(void)
     if (!known && !REGISTER_NEW_NODE) {
         ESP_LOGW(TAG, "NODE no node key: not registering until the console command \"register\" "
                  "(the auth key may work only once)");
+        s_wait_register = true;
         wait_bits(EVT_REGISTER);
+        s_wait_register = false;
     }
 
     microlink_config_t cfg = {.auth_key = AUTH_KEY, .device_name = name};
