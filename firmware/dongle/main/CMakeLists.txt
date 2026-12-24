@@ -18,3 +18,15 @@ add_custom_command(OUTPUT "${secrets_h}"
 add_custom_target(dongle_secrets DEPENDS "${secrets_h}")
 add_dependencies(${COMPONENT_LIB} dongle_secrets)
 target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_BINARY_DIR}/secrets")
+
+# The USB drive with the Windows setup files (usb_ncm_netif's drive_image)
+if(CONFIG_TINYUSB_MSC_ENABLED)
+    set(drive_img "${CMAKE_BINARY_DIR}/drive/drive.img")
+    set(drive_py "${CMAKE_CURRENT_LIST_DIR}/../tools/make_drive.py")
+    file(GLOB drive_files CONFIGURE_DEPENDS "${repo_root}/host/windows/*.ps1" "${repo_root}/host/windows/*.cmd"
+         "${CMAKE_CURRENT_LIST_DIR}/../drive/*")
+    add_custom_command(OUTPUT "${drive_img}" COMMAND "${python}" "${drive_py}" "${drive_img}"
+                       DEPENDS "${drive_py}" ${drive_files} VERBATIM)
+    add_custom_target(dongle_drive DEPENDS "${drive_img}")
+    target_add_binary_data(${COMPONENT_LIB} "${drive_img}" BINARY DEPENDS dongle_drive)
+endif()

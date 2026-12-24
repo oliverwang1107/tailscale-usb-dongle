@@ -11,6 +11,7 @@
 
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -39,6 +40,10 @@ typedef struct {
     int route_prio;                 // esp_netif default-route priority (Wi-Fi station is 100, Ethernet 50)
     usb_ncm_console_cb_t console_cb;
     void *console_ctx;
+    // CONFIG_TINYUSB_MSC_ENABLED: FAT12/16 image shown as a read-only USB drive. It is not copied. May end before the
+    // volume does; the rest reads as zeros.
+    const uint8_t *drive_image;
+    size_t drive_len;
 } usb_ncm_config_t;
 
 // Values from Kconfig ("USB NCM network interface").

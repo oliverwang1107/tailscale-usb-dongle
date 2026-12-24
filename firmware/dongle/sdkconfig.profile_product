@@ -14,3 +14,9 @@ CONFIG_USB_RECOVERY_CRASH_BACKOFF=y
 # SSH stays responsive while a large transfer runs (dongle_tcpwin.c); value chosen by measurement
 CONFIG_DONGLE_TCPWIN=y
 CONFIG_DONGLE_TCPWIN_DELAY_MS=30
+# A read-only USB drive with the Windows setup files next to the network card and the console (D42). The product ID stays
+# the one of the images without the drive: PCs that are set up must not see a new network card.
+CONFIG_TINYUSB_MSC_ENABLED=y
+CONFIG_TINYUSB_DESC_MSC_STRING="Setup files"
+# CONFIG_TINYUSB_DESC_USE_DEFAULT_PID is not set
+CONFIG_TINYUSB_DESC_CUSTOM_PID=0x4001

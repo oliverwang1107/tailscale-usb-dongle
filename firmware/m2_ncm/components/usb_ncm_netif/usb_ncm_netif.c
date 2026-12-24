@@ -42,6 +42,36 @@ _Static_assert(CONFIG_TINYUSB_NCM_IN_NTB_BUFF_MAX_SIZE <= 127 * 64 && CONFIG_TIN
                "NCM NTB buffers above 8128 bytes do not work on this USB core");
 #endif
 
+#if CONFIG_TINYUSB_MSC_ENABLED
+// Network card, console and drive together. The S3's USB controller has five IN endpoints including endpoint 0, one too
+// few for the usual set, so the console does without its notification endpoint. That one only reports modem lines, which
+// the console never uses; it is optional in TinyUSB, and Windows 11's usbser.sys works without it (tried).
+// Interfaces 0-3 are numbered as without the drive: Windows ties the network card's identity, and with it the shared
+// connection, to the interface number.
+enum { ITF_CDC, ITF_CDC_DATA, ITF_NET, ITF_NET_DATA, ITF_DRIVE, ITF_COUNT };
+enum { STR_CDC = 4, STR_MSC, STR_NET, STR_MAC };    // order of esp_tinyusb's string table (usb_descriptors.c)
+#define CDC_NO_NOTIF_LEN (8 + 9 + 5 + 5 + 4 + 5 + 9 + 7 + 7)
+#define CDC_NO_NOTIF_DESCRIPTOR(itf, str, ep_out, ep_in) \
+    8, TUSB_DESC_INTERFACE_ASSOCIATION, itf, 2, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, CDC_COMM_PROTOCOL_NONE, 0, \
+    9, TUSB_DESC_INTERFACE, itf, 0, 0, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, CDC_COMM_PROTOCOL_NONE, str, \
+    5, TUSB_DESC_CS_INTERFACE, CDC_FUNC_DESC_HEADER, U16_TO_U8S_LE(0x0120), \
+    5, TUSB_DESC_CS_INTERFACE, CDC_FUNC_DESC_CALL_MANAGEMENT, 0, (uint8_t)((itf) + 1), \
+    4, TUSB_DESC_CS_INTERFACE, CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT, 2, \
+    5, TUSB_DESC_CS_INTERFACE, CDC_FUNC_DESC_UNION, itf, (uint8_t)((itf) + 1), \
+    9, TUSB_DESC_INTERFACE, (uint8_t)((itf) + 1), 0, 2, TUSB_CLASS_CDC_DATA, 0, 0, 0, \
+    7, TUSB_DESC_ENDPOINT, ep_out, TUSB_XFER_BULK, U16_TO_U8S_LE(64), 0, \
+    7, TUSB_DESC_ENDPOINT, ep_in, TUSB_XFER_BULK, U16_TO_U8S_LE(64), 0
+#define CONFIG_LEN (TUD_CONFIG_DESC_LEN + CDC_NO_NOTIF_LEN + TUD_CDC_NCM_DESC_LEN + TUD_MSC_DESC_LEN)
+
+static const uint8_t s_config_desc[] = {
+    TUD_CONFIG_DESCRIPTOR(1, ITF_COUNT, 0, CONFIG_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+    CDC_NO_NOTIF_DESCRIPTOR(ITF_CDC, STR_CDC, 0x02, 0x82),
+    TUD_CDC_NCM_DESCRIPTOR(ITF_NET, STR_NET, STR_MAC, 0x83, 64, 0x04, 0x84, 64, CFG_TUD_NET_MTU),
+    TUD_MSC_DESCRIPTOR(ITF_DRIVE, STR_MSC, 0x01, 0x81, 64),
+};
+_Static_assert(sizeof(s_config_desc) == CONFIG_LEN, "descriptor length");
+#endif
+
 #define FRAME_MAX 1514
 #define RX_GIVE_UP_US 250000        // after this long at the in-flight limit, drop instead of holding the host back
 
@@ -272,7 +302,13 @@ static void link_update(void)
 static void on_usb_event(tinyusb_event_t *event, void *arg)
 {
     switch (event->id) {
-    case TINYUSB_EVENT_ATTACHED:  s.mounted = true;  s.suspended = false; break;
+    case TINYUSB_EVENT_ATTACHED:
+        s.mounted = true;
+        s.suspended = false;
+#if CONFIG_TINYUSB_MSC_ENABLED
+        usb_ncm_drive_mounted();
+#endif
+        break;
     case TINYUSB_EVENT_DETACHED:  s.mounted = false; s.data_open = false; break;
     case TINYUSB_EVENT_SUSPENDED: s.suspended = true;  break;
     case TINYUSB_EVENT_RESUMED:   s.suspended = false; break;
@@ -378,6 +414,9 @@ esp_err_t usb_ncm_start(const usb_ncm_config_t *cfg, esp_netif_t **out_netif)
     ESP_RETURN_ON_FALSE(!s.netif, ESP_ERR_INVALID_STATE, TAG, "already started");
     s.mode = cfg->mode;
 
+#if CONFIG_TINYUSB_MSC_ENABLED
+    ESP_RETURN_ON_ERROR(usb_ncm_drive_init(cfg->drive_image, cfg->drive_len), TAG, "drive image");
+#endif
     // Fixed addresses from the chip's MAC, one per end. Windows identifies the card by USB serial number (also the MAC)
     // and by the host-side address, so both stay the same on every plug-in.
     uint8_t dev_mac[6], host_mac[6];
@@ -405,6 +444,9 @@ esp_err_t usb_ncm_start(const usb_ncm_config_t *cfg, esp_netif_t **out_netif)
         .port = TINYUSB_PORT_FULL_SPEED_0,
         .task = { .size = 4096, .priority = CONFIG_USB_NCM_TASK_PRIO, .xCoreID = CONFIG_USB_NCM_TASK_CORE },
         .event_cb = on_usb_event,
+#if CONFIG_TINYUSB_MSC_ENABLED
+        .descriptor = { .full_speed_config = s_config_desc },
+#endif
     };
     // Keep this order: the install resets the string table, so a MAC string set before it is lost and Windows then refuses
     // the card (Code 10, problem status 0xC000090B). The host asks for strings 100 ms or more after the install.

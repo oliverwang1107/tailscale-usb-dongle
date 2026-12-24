@@ -13,7 +13,7 @@ netif only (D4/D5) + forwarding limited to USB <-> tunnel (D28, `components/dong
 | test | `.\build.ps1` | test profile (D27): Wi-Fi uplink, USB 192.168.78.1/24, DHCP gives the host .2, no router, no DNS, **no route**; boot timer 600 s |
 | test121 | `.\build.ps1 -Name test121 -Route 121` | the same, DHCP also sends 100.64.0.0/10 via 192.168.78.1 (option 121) |
 | final | `.\build.ps1 -Name final -Timer 0` | test profile, no boot timer, no route: the image to leave on the board |
-| product | `.\build.ps1 -Profile product` | product profile (D9): no Wi-Fi, USB static 192.168.137.2/24, gateway/DNS .1, entropy from the start of app_main (D29) |
+| product | `.\build.ps1 -Profile product` | product profile (D9): no Wi-Fi, USB static 192.168.137.2/24, gateway/DNS .1, entropy from the start of app_main (D29), read-only USB drive with the Windows setup files (D42) |
 
 `-Flash` writes the image to the board right after the build (`tools\board.py app-flash`: app partition only,
 after checking the MAC, the 8 MB backup and that the board's partition table equals the build's).
@@ -41,6 +41,9 @@ enters ROM download mode.
 
 * `tools\board.py` find the board by MAC; console, log (redacted, D23), download/touch, app-only flash.
 * `tools\recovery_test.py` the recovery sequence (download, touch, boot timer, each followed by an app flash).
+* `tools\make_drive.py` makes the drive: the two `.cmd` files of `host\windows` and `drive\README.txt` (all names ASCII, see its header) are visible, the
+  scripts behind them hidden. The build runs it; `tools\drive_host_test.py` reads the result back with ESP-IDF's FatFs.
+* `tools\drive_check.ps1 -Mac M` card, console and drive as Windows sees them, and the drive's content.
 * `tools\crash_test.py` `rebind` and a crash loop; needs an image built with `CONFIG_DONGLE_TEST_FAULTS=y`.
 * `tools\hwtest.py` PC-side measurements: adapter, first ping after boot (D6), PC vs stick ping, DF/MTU, load.
 * `tools\netstate.ps1` read-only snapshot of routes, DNS servers, adapters, Tailscale state.

@@ -764,6 +764,11 @@ void app_main(void)
     /* USB first, so that the console is there to watch the rest */
     usb_ncm_config_t ncfg = USB_NCM_CONFIG_DEFAULT();
     ncfg.console_cb = on_console_line;
+#if CONFIG_TINYUSB_MSC_ENABLED
+    extern const uint8_t drive_start[] asm("_binary_drive_img_start"), drive_end[] asm("_binary_drive_img_end");
+    ncfg.drive_image = drive_start;
+    ncfg.drive_len = drive_end - drive_start;
+#endif
     esp_netif_t *ncm = NULL;
     ESP_ERROR_CHECK(usb_ncm_start(&ncfg, &ncm));
     for (int i = 0; usb_recovery_backoff_left_s() > 0; i++) {

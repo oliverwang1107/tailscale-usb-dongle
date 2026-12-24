@@ -1,10 +1,10 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-「設定隨身棒.cmd」和「還原電腦.cmd」點兩下後執行的流程，平常不用直接執行。
+「Setup.cmd」和「Undo.cmd」點兩下後執行的流程，平常不用直接執行。
 .DESCRIPTION
 自己要求管理員權限，再呼叫 Setup / Test / Undo-Dongle.ps1。遇到隨身棒沒插、官方 Tailscale 連線中、網路共用給別張網卡用時，
-說明並等使用者處理。過程存進同一個資料夾的 dongle.log（裡面有 tailnet 名稱，不要公開）。
+說明並等使用者處理。過程存進同一個資料夾的 dongle.log，那裡不能寫（隨身棒的磁碟）就存到暫存資料夾。裡面有 tailnet 名稱，不要公開。
 #>
 [CmdletBinding()]
 param([ValidateSet('Setup', 'Undo')][string]$Action = 'Setup')
@@ -86,7 +86,7 @@ function Invoke-EasyUndo {
         [void](Read-Answer "`n請把隨身棒插上，等 5 秒，再按 Enter 重試（要放棄就關掉這個視窗）")
     }
     if ($u.Code -eq 0) { Write-Host "`n還原完成，可以拔掉隨身棒了。" -ForegroundColor Green }
-    else { Write-Host "`n還原沒有全部完成，請看上面的訊息。可以再點兩下「還原電腦」試一次。" -ForegroundColor Yellow }
+    else { Write-Host "`n還原沒有全部完成，請看上面的訊息。可以再點兩下「Undo」試一次。" -ForegroundColor Yellow }
     $u.Code
 }
 
@@ -98,7 +98,9 @@ function Invoke-Easy([string]$What) {
     }
     $log = $null
     foreach ($dir in $script:Here, $env:TEMP) {
-        try { $log = Join-Path $dir 'dongle.log'; [void](Start-Transcript -Path $log -Append -ErrorAction Stop); break } catch { $log = $null }
+        $log = Join-Path $dir 'dongle.log'
+        # 先自己寫一次：從隨身棒的唯讀磁碟執行時，Start-Transcript 寫不進去也不會報錯；檔案有 UTF-8 標記，中文才不會變亂碼
+        try { [IO.File]::AppendAllText($log, "`r`n", [Text.Encoding]::UTF8); [void](Start-Transcript -Path $log -Append -ErrorAction Stop); break } catch { $log = $null }
     }
     try { $code = $(if ($What -eq 'Undo') { Invoke-EasyUndo } else { Invoke-EasySetup }) }
     catch { $code = 1; Write-Host "`n未預期的錯誤：$($_.Exception.Message)" -ForegroundColor Red }

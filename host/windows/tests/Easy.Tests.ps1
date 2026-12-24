@@ -49,6 +49,11 @@ $take = '4|[停止] 網路共用現在（或以前）是給別張網卡用的。
 Play Setup
 Check '一次成功：設定、檢查各一次，沒有多問' ($Code -eq 0 -and $Calls -eq "$S,$T" -and $Text -match '設定完成' -and $Asked.Count -eq 1)
 Check '…過程有存成檔案' ((Get-Content -Raw -Encoding UTF8 "$script:Here\dongle.log") -match '設定完成')
+$temp = $env:TEMP; $env:TEMP = Join-Path $root 'temp'; [void](New-Item -ItemType Directory -Force $env:TEMP)
+Remove-Item "$script:Here\dongle.log"; [void](New-Item -ItemType Directory "$script:Here\dongle.log")   # 這個名稱寫不進去，和唯讀的磁碟一樣
+Play Setup
+Check '資料夾不能寫：過程改存到暫存資料夾，並說出正確的位置' ($Code -eq 0 -and $Text.Contains("$env:TEMP\dongle.log") -and (Get-Content -Raw -Encoding UTF8 "$env:TEMP\dongle.log") -match '設定完成')
+Remove-Item "$script:Here\dongle.log"; $env:TEMP = $temp
 Play Setup -Setup '5|找到 0 張網卡', '5|找到 0 張網卡', '0|ok' -Answers '', ''
 Check '沒插隨身棒：請使用者插上，重試到成功' ($Code -eq 0 -and $Calls -eq "$S,$S,$S,$T" -and $Asked[0] -match '插上')
 Play Setup -Setup '3|官方 Tailscale 正在連線', '0|ok' -Answers ''
@@ -93,7 +98,7 @@ $real = (Get-Content -Raw -Encoding UTF8 (Join-Path $src 'DongleCommon.ps1')) + 
 foreach ($m in '加 -TakeOverIcs', '主機名稱這次沒有設定', 'VPN 或防火牆擋下', '官方 Tailscale 正在連線') { Check "真正的腳本有這句：$m" ($real.Contains($m)) }
 
 # 真的從 .cmd 執行，只有 Easy-Dongle.ps1 是假的
-foreach ($pair in @('設定隨身棒.cmd', 'Setup'), @('還原電腦.cmd', 'Undo')) {
+foreach ($pair in @('Setup.cmd', 'Setup'), @('Undo.cmd', 'Undo')) {
     $cmd = Join-Path $script:Here $pair[0]; Copy-Item (Join-Path $src $pair[0]) $cmd
     Remove-Item "$script:Here\Easy-Dongle.ps1" -ErrorAction SilentlyContinue
     $psi = New-Object Diagnostics.ProcessStartInfo $cmd; $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true

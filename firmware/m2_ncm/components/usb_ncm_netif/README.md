@@ -41,11 +41,20 @@ offer the stick itself as DNS server. The component refuses to build without it.
   A 1200-baud open/close also enters download mode. Logs go to the console (last `USB_NCM_CONSOLE_BUF` bytes are kept
   until a terminal opens).
 
+## Read-only drive (optional)
+
+With `CONFIG_TINYUSB_MSC_ENABLED=y` the stick also shows a small USB drive: `cfg.drive_image` / `cfg.drive_len`, a FAT12/16
+image that stays in flash. The S3 has five IN endpoints including endpoint 0, one too few for card, console and drive, so
+the console then has no notification endpoint. Windows 11's usbser.sys accepts that (tried); Linux' cdc_acm probably does
+not, which costs the console there but not the card. Set `CONFIG_TINYUSB_DESC_CUSTOM_PID=0x4001` so that PCs that know the
+stick without the drive keep the same network adapter. "Eject" in Explorer removes only the drive, until the next plug-in.
+
 ## How it hooks in
 
 esp_tinyusb's `tinyusb_net.c` drops frames when the NTBs are full and has no back-pressure. Instead of patching it, the
 component wraps five symbols at link time (`-Wl,--wrap`, see CMakeLists.txt): `tud_network_recv_cb`,
 `tud_network_xmit_cb`, `netd_xfer_cb`, `netd_control_xfer_cb`, `netd_reset`. Neither managed component is modified.
+The drive replaces esp_tinyusb's storage layer (`tinyusb_msc.c`) the same way.
 
 ## Order of calls that matters
 
