@@ -38,7 +38,8 @@ flowchart LR
 | 連續當機 | 自己重試並恢復，間隔逐次拉長 |
 | 從隨身棒的磁碟點兩下設定 | 成功 |
 | 重新啟動隨身棒 | 約 10 秒後恢復連線 |
-| tailnet 的主機名稱 | Windows 上完整名稱和短名稱都查得到 |
+| tailnet 的主機名稱 | Windows 上完整名稱和短名稱都查得到，也能用短名稱 SSH 登入 |
+| 用標籤限制隨身棒只能 SSH | 有效，其他連接埠被擋住 |
 
 連續傳輸 30 分鐘（加入磁碟之前的版本）：151 次傳輸沒有失敗，上傳平均 3.68、下載 3.42 Mbps；ping 對端 1830/1830，平均 37 ms，最大 129 ms；沒有重開機或斷線。
 
@@ -50,7 +51,7 @@ flowchart LR
 - 大於 1280 bytes 又允許分片的 UDP 和 ping 不通；TCP 正常。
 - 不能和電腦上開著的 VPN（實測 ProtonVPN）同時用，也不能和連線中的官方 Tailscale 同時用。
 - 節點金鑰以**明文**存在 flash。拿到隨身棒的人可以讀出來。遺失時請立刻到 Tailscale 後台移除這個節點，
-  並先用標籤和 ACL 限制它能連到哪裡。加密 NVS 的程式在 `components/dongle_nvs`，預設關閉，還沒在硬體上測過。
+  並先[用標籤和 ACL 限制它能連到哪裡](docs/ACL.md)。加密 NVS 的程式在 `components/dongle_nvs`，預設關閉，還沒在硬體上測過。
 - 能連到隨身棒序列埠的程式可以用 `download` 指令換掉韌體。
 - 公司或學校的電腦，使用前先確認規定。
 
@@ -102,6 +103,10 @@ powershell -ExecutionPolicy Bypass -File .\Undo-Dongle.ps1           # 還原
 
 它會改到的每一項，以及 Linux 的做法，見 [host/README.md](host/README.md)。
 
+## 限制權限
+
+開始日常使用之前，先限制隨身棒能連到哪裡：遺失時，撿到的人就只能嘗試 SSH。規則範例和檢查方法見 [docs/ACL.md](docs/ACL.md)。
+
 ## 資料夾
 
 | 路徑 | 內容 |
@@ -112,6 +117,7 @@ powershell -ExecutionPolicy Bypass -File .\Undo-Dongle.ps1           # 還原
 | `host` | 電腦端的設定、檢查、還原腳本 |
 | `patches` | 對 MicroLink 的修改，編譯時套用到副本 |
 | `bench` | 量速度和延遲的工具 |
+| `docs/ACL.md` | 用標籤和 ACL 限制隨身棒的權限 |
 | `docs/PLAN.md` | 設計決策和理由（程式註解裡的 D1、D2… 指的就是這份） |
 
 ## 授權

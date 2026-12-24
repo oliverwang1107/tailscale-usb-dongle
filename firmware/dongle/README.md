@@ -44,6 +44,8 @@ enters ROM download mode.
 * `tools\make_drive.py` makes the drive: the two `.cmd` files of `host\windows` and `drive\README.txt` (all names ASCII, see its header) are visible, the
   scripts behind them hidden. The build runs it; `tools\drive_host_test.py` reads the result back with ESP-IDF's FatFs.
 * `tools\drive_check.ps1 -Mac M` card, console and drive as Windows sees them, and the drive's content.
+* `tools\acl_check.ps1 [-Peer IP] [-BlockedPort n]` does the tailnet policy limit the stick? Run it before and after the
+  limit: a peer's own firewall looks the same.
 * `tools\crash_test.py` `rebind` and a crash loop; needs an image built with `CONFIG_DONGLE_TEST_FAULTS=y`.
 * `tools\hwtest.py` PC-side measurements: adapter, first ping after boot (D6), PC vs stick ping, DF/MTU, load.
 * `tools\netstate.ps1` read-only snapshot of routes, DNS servers, adapters, Tailscale state.
